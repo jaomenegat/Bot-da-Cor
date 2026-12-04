@@ -16,24 +16,14 @@ def random_hex():
 async def cycle_color(bot):
     while True:
         primary = random_hex()
-        route = Route(
-            "PATCH",
-            "/guilds/{guild_id}/roles/{role_id}",
-            guild_id=GUILD_ID,
-            role_id=ROLE_ID
-        )
-        await bot.http.request(
-            route,
-            json={"color": primary}
-        )
-        p = f"#{primary:06x}"
-        print(f"Color updated: {p}")
+        route = Route("PATCH", "/guilds/{guild_id}/roles/{role_id}", guild_id=GUILD_ID, role_id=ROLE_ID)
+        await bot.http.request(route, json={"color": primary})
+        print(f"Color updated: #{primary:06x}")
         await asyncio.sleep(INTERVAL)
 
 intents = discord.Intents.default()
 intents.message_content = True
 bot = discord.Client(intents=intents)
-
 task = None
 
 @bot.event
@@ -54,7 +44,7 @@ async def on_message(message):
             await message.channel.send("🌈 jarvis ativar.")
         else:
             await message.channel.send("Ja ta funcionando zé.")
-    elif cmd == "unrainbow":
+    if cmd == "unrainbow":
         if task is not None and not task.done():
             task.cancel()
             task = None
