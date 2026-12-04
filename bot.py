@@ -62,14 +62,15 @@ class Signup(discord.ui.View):
 class GVG(commands.Bot):
     async def setup_hook(self):
         for e in db.execute('SELECT * FROM events WHERE message IS NOT NULL'):
-            self.add_view(Signup(e),message_id=int(e['message']))
-        self.tree.clear_commands(guild=GUILD)
-        await self.tree.sync(guild=GUILD)
+            try:
+                self.add_view(Signup(e),message_id=int(e['message']))
+            except Exception:
+                logging.exception('Falha ao restaurar evento %s', e['id'])
         schedule.start(); heartbeat.start()
 gvg=GVG(command_prefix="#", intents=intents, help_command=None, case_insensitive=True)
 @gvg.event
 async def on_ready():
-    print(f'Bot GvG: {gvg.user}')
+    print(f'Bot GvG: {gvg.user}', flush=True)
     if get('rainbow','1')=='1' and not rainbow.is_running(): rainbow.start()
 @gvg.event
 async def on_message(message):
@@ -93,4 +94,3 @@ async def refresh(e):
     c=await gvg.fetch_channel(int(e['channel'])); m=await c.fetch_message(int(e['message'])); e=event(e['id']); await m.edit(embed=embed(e),view=Signup(e))
 async def publish():
     async with lock:
-        week,sat,sun=dates(); channel=get('channel')
