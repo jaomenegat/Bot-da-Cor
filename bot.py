@@ -2,8 +2,7 @@ import asyncio, os, random, sqlite3, csv, io, logging
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import discord
-from discord import app_commands
-from discord.ext import tasks
+from discord.ext import tasks, commands
 from dotenv import load_dotenv
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -60,13 +59,14 @@ class Signup(discord.ui.View):
                 else: db.execute('DELETE FROM signups WHERE event=? AND user=?',(self.eid,uid))
             await i.followup.send('Você está inscrito para '+('sábado e domingo' if a and b else 'sábado' if a else 'domingo')+'.' if a or b else 'Inscrição cancelada.',ephemeral=True)
             await refresh(e)
-class GVG(discord.Client):
+class GVG(commands.Bot):
     async def setup_hook(self):
         for e in db.execute('SELECT * FROM events WHERE message IS NOT NULL'):
             self.add_view(Signup(e),message_id=int(e['message']))
-        await tree.sync(guild=GUILD)
+        self.tree.clear_commands(guild=GUILD)
+        await self.tree.sync(guild=GUILD)
         schedule.start(); heartbeat.start()
-gvg=GVG(intents=intents); tree=app_commands.CommandTree(gvg)
+gvg=GVG(command_prefix="#", intents=intents, help_command=None, case_insensitive=True)
 @gvg.event
 async def on_ready():
     print(f'Bot GvG: {gvg.user}')
@@ -75,7 +75,9 @@ async def on_ready():
 async def on_message(message):
     if message.author.bot or not message.guild or message.guild.id!=GUILD_ID: return
     cmd=message.content.strip().lower()
-    if cmd not in ('#rainbow','#unrainbow'): return
+    if cmd not in ('#rainbow','#unrainbow'):
+        await gvg.process_commands(message)
+        return
     if not message.author.guild_permissions.manage_roles: return
     if cmd=='#rainbow':
         put('rainbow',1)
@@ -92,85 +94,3 @@ async def refresh(e):
 async def publish():
     async with lock:
         week,sat,sun=dates(); channel=get('channel')
-        if not channel: return 'Configure o canal primeiro.'
-        e=db.execute('SELECT * FROM events WHERE week=?',(week,)).fetchone()
-        if e and e['message']: return 'A inscrição desta semana já foi publicada.'
-        if not e:
-            with db: db.execute('UPDATE events SET closed=1 WHERE week<>?',(week,))
-            with db: db.execute('INSERT INTO events(week,sat,sun,channel) VALUES(?,?,?,?)',(week,sat,sun,channel))
-            e=db.execute('SELECT * FROM events WHERE week=?',(week,)).fetchone()
-        c=await gvg.fetch_channel(int(e['channel'])); role=get('role'); m=await c.send(content=f'<@&{role}>' if role else None,embed=embed(e),view=Signup(e),allowed_mentions=discord.AllowedMentions(everyone=False,users=False,roles=[discord.Object(id=int(role))] if role else False))
-        with db: db.execute('UPDATE events SET message=? WHERE id=?',(str(m.id),e['id']))
-        return 'Inscrição publicada!'
-@tasks.loop(seconds=30)
-async def schedule():
-    await gvg.wait_until_ready()
-    try:
-        if get('channel'): await publish()
-    except Exception: logging.exception('Agendamento')
-@tasks.loop(hours=1)
-async def heartbeat():
-    await gvg.wait_until_ready()
-    try: await gvg.fetch_user(gvg.user.id); print('Discord API OK')
-    except Exception: logging.exception('Heartbeat')
-group=app_commands.Group(name='gvg',description='Gerenciar guerras de guilda',default_permissions=discord.Permissions(manage_guild=True))
- 
-async def check(i):
-    if i.guild_id==GUILD_ID and i.permissions.manage_guild: return True
-    await i.response.send_message('Sem permissão.',ephemeral=True); return False
-group.interaction_check = check
-@group.command(name='configurar',description='Configurar inscrições')
-async def configurar(i:discord.Interaction,canal:discord.TextChannel,cargo:discord.Role,banner:str=None,cor:str=None):
-    import re
-    if banner and not re.fullmatch(r'https://\S+',banner): return await i.response.send_message('URL HTTPS inválida.',ephemeral=True)
-    if cor and not re.fullmatch(r'#[0-9a-fA-F]{6}',cor): return await i.response.send_message('Cor inválida.',ephemeral=True)
-    put('channel',canal.id); put('role',cargo.id)
-    if banner: put('banner',banner)
-    if cor: put('cor',cor)
-    await i.response.send_message('Configuração salva.',ephemeral=True)
-@group.command(name='publicar',description='Publicar inscrição da semana')
-async def publicar(i:discord.Interaction):
-    await i.response.defer(ephemeral=True); await i.followup.send(await publish(),ephemeral=True)
-def csvfile(e):
-    s=io.StringIO(); w=csv.writer(s); w.writerow(['Discord ID','Sabado','Domingo']); w.writerows((u['user'],'Sim' if u['sat'] else 'Nao','Sim' if u['sun'] else 'Nao') for u in users(e['id'])); return discord.File(io.BytesIO(s.getvalue().encode('utf-8-sig')),filename=f"gvg-{e['week']}.csv")
-@group.command(name='inscritos',description='Consultar inscritos')
-async def inscritos(i:discord.Interaction,evento:int=None):
-    e=event(evento)
-    if not e: return await i.response.send_message('Nenhum evento encontrado.',ephemeral=True)
-    u=users(e['id']); msg='\n\n'.join('**'+label+'**\n'+('\n'.join(f"<@{x['user']}>" for x in u if x[k]) or 'Nenhum inscrito') for k,label in [('sat','Sábado'),('sun','Domingo')]); await i.response.send_message(msg if len(msg)<1900 else 'Lista extensa:',file=csvfile(e) if len(msg)>=1900 else discord.utils.MISSING,ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
-@group.command(name='exportar',description='Exportar CSV')
-async def exportar(i:discord.Interaction,evento:int=None):
-    e=event(evento)
-    if not e: return await i.response.send_message('Nenhum evento encontrado.',ephemeral=True)
-    await i.response.send_message(file=csvfile(e),ephemeral=True)
-@group.command(name='painel',description='Painel administrativo')
-async def painel(i:discord.Interaction):
-    e=event()
-    if not e: return await i.response.send_message('Nenhum evento encontrado.',ephemeral=True)
-    await i.response.send_message(embed=embed(e),ephemeral=True)
-async def state(i,closed):
-    await i.response.defer(ephemeral=True)
-    async with lock:
-        e=event()
-        if not e: return await i.followup.send('Nenhum evento encontrado.',ephemeral=True)
-        with db: db.execute('UPDATE events SET closed=? WHERE id=?',(closed,e['id']))
-        await refresh(e)
-    await i.followup.send('Estado atualizado.',ephemeral=True)
-@group.command(name='encerrar',description='Fechar inscrições')
-async def encerrar(i:discord.Interaction): await state(i,1)
-@group.command(name='reabrir',description='Reabrir inscrições')
-async def reabrir(i:discord.Interaction): await state(i,0)
-@group.command(name='historico',description='Consultar semanas anteriores')
-async def historico(i:discord.Interaction):
-    rows=db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 15'); await i.response.send_message('\n'.join(f"#{e['id']} • {fmt(e['sat'])} e {fmt(e['sun'])} • {len(users(e['id']))} jogadores" for e in rows) or 'Sem histórico.',ephemeral=True)
-@tree.command(name='ping',description='Verificar o bot',guild=GUILD)
-async def ping(i:discord.Interaction): await i.response.send_message(f'Online! Latência: {gvg.latency*1000:.0f} ms',ephemeral=True)
-tree.add_command(group,guild=GUILD)
-@tree.error
-async def error(i,e):
-    logging.error('Comando: %s',e)
-    if i.response.is_done(): await i.followup.send('Erro. Confira o console.',ephemeral=True)
-    else: await i.response.send_message('Erro. Confira o console.',ephemeral=True)
-async def main():
-    async with gvg: await gvg.start(TOKEN)
-if __name__=='__main__': asyncio.run(main())
