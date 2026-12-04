@@ -70,7 +70,7 @@ class GVG(commands.Bot):
 gvg=GVG(command_prefix="#", intents=intents, help_command=None, case_insensitive=True)
 @gvg.event
 async def on_ready():
-    print(f'Bot GvG: {gvg.user}', flush=True)
+    print(f'Bot GvG v2.1.2: {gvg.user}', flush=True)
     if get('rainbow','1')=='1' and not rainbow.is_running(): rainbow.start()
 @gvg.event
 async def on_message(message):
@@ -94,3 +94,97 @@ async def refresh(e):
     c=await gvg.fetch_channel(int(e['channel'])); m=await c.fetch_message(int(e['message'])); e=event(e['id']); await m.edit(embed=embed(e),view=Signup(e))
 async def publish():
     async with lock:
+        week,sat,sun=dates(); channel=get('channel')
+        if not channel: return 'Configure o canal primeiro com #gvg configurar.'
+        e=db.execute('SELECT * FROM events WHERE week=?',(week,)).fetchone()
+        if e and e['message']: return 'A inscrição desta semana já foi publicada.'
+        if not e:
+            with db: db.execute('UPDATE events SET closed=1 WHERE week<>?',(week,))
+            with db: db.execute('INSERT INTO events(week,sat,sun,channel) VALUES(?,?,?,?)',(week,sat,sun,channel))
+            e=db.execute('SELECT * FROM events WHERE week=?',(week,)).fetchone()
+        c=await gvg.fetch_channel(int(e['channel'])); role=get('role'); m=await c.send(content=f'<@&{role}>' if role else None,embed=embed(e),view=Signup(e),allowed_mentions=discord.AllowedMentions(everyone=False,users=False,roles=[discord.Object(id=int(role))] if role else False))
+        with db: db.execute('UPDATE events SET message=? WHERE id=?',(str(m.id),e['id']))
+        return 'Inscrição publicada!'
+@tasks.loop(seconds=30)
+async def schedule():
+    await gvg.wait_until_ready()
+    try:
+        if get('channel'): await publish()
+    except Exception: logging.exception('Agendamento')
+@tasks.loop(hours=1)
+async def heartbeat():
+    await gvg.wait_until_ready()
+    try: await gvg.fetch_user(gvg.user.id); print('Discord API OK')
+    except Exception: logging.exception('Heartbeat')
+@gvg.group(name='gvg', invoke_without_command=True)
+@commands.has_guild_permissions(manage_guild=True)
+async def group(ctx):
+    await ctx.send('**Comandos GvG**\n`#gvg configurar #canal @cargo [banner] [cor]`\n`#gvg publicar` · `#gvg inscritos [evento]` · `#gvg painel`\n`#gvg encerrar` · `#gvg reabrir` · `#gvg exportar [evento]` · `#gvg historico`')
+
+@group.command()
+@commands.has_guild_permissions(manage_guild=True)
+async def configurar(ctx, canal: discord.TextChannel, cargo: discord.Role, banner: str=None, cor: str=None):
+    import re
+    if banner and re.fullmatch(r'#[0-9a-fA-F]{6}',banner) and cor is None: cor,banner=banner,None
+    if banner and not re.fullmatch(r'https://\S+',banner): return await ctx.send('URL HTTPS inválida.')
+    if cor and not re.fullmatch(r'#[0-9a-fA-F]{6}',cor): return await ctx.send('Cor inválida.')
+    put('channel',canal.id); put('role',cargo.id)
+    if banner: put('banner',banner)
+    if cor: put('cor',cor)
+    await ctx.send('Configuração salva.')
+@group.command()
+@commands.has_guild_permissions(manage_guild=True)
+async def publicar(ctx): await ctx.send(await publish())
+def csvfile(e):
+    s=io.StringIO(); w=csv.writer(s); w.writerow(['Discord ID','Sabado','Domingo']); w.writerows((u['user'],'Sim' if u['sat'] else 'Nao','Sim' if u['sun'] else 'Nao') for u in users(e['id'])); return discord.File(io.BytesIO(s.getvalue().encode('utf-8-sig')),filename=f"gvg-{e['week']}.csv")
+@group.command()
+@commands.has_guild_permissions(manage_guild=True)
+async def inscritos(ctx, evento:int=None):
+    e=event(evento)
+    if not e: return await ctx.send('Nenhum evento encontrado.')
+    u=users(e['id']); msg='\n\n'.join('**'+label+'**\n'+('\n'.join(f"<@{x['user']}>" for x in u if x[k]) or 'Nenhum inscrito') for k,label in [('sat','Sábado'),('sun','Domingo')]); await ctx.send(msg,allowed_mentions=discord.AllowedMentions.none()) if len(msg)<1900 else await ctx.send('Lista extensa:',file=csvfile(e))
+@group.command()
+@commands.has_guild_permissions(manage_guild=True)
+async def exportar(ctx, evento:int=None):
+    e=event(evento)
+    if not e: return await ctx.send('Nenhum evento encontrado.')
+    await ctx.send(file=csvfile(e))
+@group.command()
+@commands.has_guild_permissions(manage_guild=True)
+async def painel(ctx):
+    e=event()
+    if not e: return await ctx.send('Nenhum evento encontrado.')
+    await ctx.send(embed=embed(e))
+async def state(ctx,closed):
+    async with lock:
+        e=event()
+        if not e: return await ctx.send('Nenhum evento encontrado.')
+        with db: db.execute('UPDATE events SET closed=? WHERE id=?',(closed,e['id']))
+        await refresh(e)
+    await ctx.send('Estado atualizado.')
+@group.command()
+@commands.has_guild_permissions(manage_guild=True)
+async def encerrar(ctx): await state(ctx,1)
+@group.command()
+@commands.has_guild_permissions(manage_guild=True)
+async def reabrir(ctx): await state(ctx,0)
+@group.command()
+@commands.has_guild_permissions(manage_guild=True)
+async def historico(ctx):
+    rows=db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 15'); await ctx.send('\n'.join(f"#{e['id']} • {fmt(e['sat'])} e {fmt(e['sun'])} • {len(users(e['id']))} jogadores" for e in rows) or 'Sem histórico.')
+@gvg.command()
+async def ping(ctx): await ctx.send(f'Online! Latência: {gvg.latency*1000:.0f} ms')
+@gvg.event
+async def on_command_error(ctx,error):
+    if isinstance(error,commands.CommandNotFound): return
+    if isinstance(error,commands.CheckFailure): return await ctx.send('Sem permissão.')
+    if isinstance(error,commands.UserInputError): return await ctx.send(f'Argumentos inválidos. Uso: #{ctx.command.qualified_name} {ctx.command.signature}')
+    logging.error('Comando: %s',error); await ctx.send('Erro. Confira o console.')
+async def main():
+    async with gvg: await gvg.start(TOKEN)
+if __name__=='__main__':
+    try:
+        asyncio.run(main())
+    except Exception:
+        logging.exception('Falha fatal na inicialização')
+        raise
