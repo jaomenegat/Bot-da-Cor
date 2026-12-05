@@ -20,6 +20,8 @@ def put(k,v):
     with db: db.execute('INSERT OR REPLACE INTO config VALUES(?,?)',(k,str(v)))
 def event(id=None):
     return db.execute('SELECT * FROM events WHERE id=?',(id,)).fetchone() if id is not None else db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 1').fetchone()
+def current_event():
+    return db.execute('SELECT * FROM events WHERE week=?',(dates()[0],)).fetchone()
 def users(id): return db.execute('SELECT * FROM signups WHERE event=? ORDER BY user',(id,)).fetchall()
 def dates():
     d=datetime.now(ZoneInfo('America/Sao_Paulo')).date(); t=d-timedelta(days=(d.weekday()-1)%7); return t.isoformat(),(t+timedelta(days=4)).isoformat(),(t+timedelta(days=5)).isoformat()
@@ -50,7 +52,7 @@ class Signup(discord.ui.View):
         await i.response.defer(ephemeral=True)
         async with lock:
             e=event(self.eid)
-            if i.guild_id!=GUILD_ID or not e or e['closed'] or str(i.message.id)!=e['message']: return await i.followup.send('Inscrição indisponível.',ephemeral=True)
+            if i.guild_id!=GUILD_ID or not e or e['week']!=dates()[0] or e['closed'] or str(i.message.id)!=e['message']: return await i.followup.send('Inscrição indisponível.',ephemeral=True)
             uid=str(i.user.id); old=db.execute('SELECT sat,sun FROM signups WHERE event=? AND user=?',(self.eid,uid)).fetchone(); a,b=old if old else (0,0)
             if action=='sat': a=1-a
             elif action=='sun': b=1-b
@@ -98,7 +100,7 @@ class GVG(commands.Bot):
 gvg=GVG(command_prefix="#", intents=intents, help_command=None, case_insensitive=True)
 @gvg.event
 async def on_ready():
-    print(f'Bot GvG v2.2.0: {gvg.user}', flush=True)
+    print(f'Bot GvG v1.0: {gvg.user}', flush=True)
     if get('rainbow','1')=='1' and not rainbow.is_running(): rainbow.start()
 @gvg.event
 async def on_message(message):
@@ -125,12 +127,13 @@ async def refresh(e):
 async def publish(manual=False):
     async with lock:
         week,sat,sun=dates(); channel=get('channel')
+        if not manual and get('gvg_skip_week')==week: return 'Publicação automática suspensa nesta semana.'
         if not channel: return 'Configure o canal primeiro com #gvg configurar.'
         e=db.execute('SELECT * FROM events WHERE week=?',(week,)).fetchone()
         if e and e['message'] and (not manual or e['layout']==2): return 'A inscrição desta semana já foi publicada.'
         if not e:
             with db: db.execute('UPDATE events SET closed=1 WHERE week<>?',(week,))
-            with db: db.execute('INSERT INTO events(week,sat,sun,channel) VALUES(?,?,?,?)',(week,sat,sun,channel))
+            with db: db.execute('INSERT INTO events(id,week,sat,sun,channel) VALUES(?,?,?,?,?)',(max(int(get('gvg_last_id','0')),db.execute('SELECT COALESCE(MAX(id),0) FROM events').fetchone()[0])+1,week,sat,sun,channel))
             e=db.execute('SELECT * FROM events WHERE week=?',(week,)).fetchone()
         c=await gvg.fetch_channel(int(channel)); role=get('role')
         m=await c.send(view=SignupV2(e),allowed_mentions=discord.AllowedMentions(everyone=False,users=False,roles=[discord.Object(id=int(role))] if role else False))
@@ -140,6 +143,7 @@ async def publish(manual=False):
 async def schedule():
     await gvg.wait_until_ready()
     try:
+        async with lock: settle(db,dates()[0])
         if get('channel'): await publish()
     except Exception: logging.exception('Agendamento')
 @tasks.loop(hours=1)
@@ -157,7 +161,7 @@ def gvg_allowed():
 @gvg.group(name='gvg', invoke_without_command=True)
 @gvg_allowed()
 async def group(ctx):
-    await ctx.send('**Comandos GvG**\n`#gvg configurar #canal @cargo [banner] [cor]`\n`#gvg publicar` · `#gvg inscritos [evento]` · `#gvg painel`\n`#gvg encerrar` · `#gvg reabrir` · `#gvg exportar [evento]` · `#gvg historico` · `#gvg permissoes @Cargo`')
+    await ctx.send('**Comandos GvG**\n`#gvg configurar #canal @cargo [banner] [cor]`\n`#gvg publicar` · `#gvg inscritos [evento]` · `#gvg painel`\n`#gvg limpar` · `#gvg encerrar` · `#gvg reabrir` · `#gvg exportar [evento]` · `#gvg historico` · `#gvg permissoes @Cargo`')
 
 @group.command()
 @gvg_allowed()
@@ -186,24 +190,24 @@ def csvfile(e):
 @group.command()
 @gvg_allowed()
 async def inscritos(ctx, evento:int=None):
-    e=event(evento)
+    e=event(evento) if evento is not None else current_event()
     if not e: return await ctx.send('Nenhum evento encontrado.')
     u=users(e['id']); msg='\n\n'.join('**'+label+'**\n'+('\n'.join(f"<@{x['user']}>" for x in u if x[k]) or 'Nenhum inscrito') for k,label in [('sat','Sábado'),('sun','Domingo')]); await ctx.send(msg,allowed_mentions=discord.AllowedMentions.none()) if len(msg)<1900 else await ctx.send('Lista extensa:',file=csvfile(e))
 @group.command()
 @gvg_allowed()
 async def exportar(ctx, evento:int=None):
-    e=event(evento)
+    e=event(evento) if evento is not None else current_event()
     if not e: return await ctx.send('Nenhum evento encontrado.')
     await ctx.send(file=csvfile(e))
 @group.command()
 @gvg_allowed()
 async def painel(ctx):
-    e=event()
+    e=current_event()
     if not e: return await ctx.send('Nenhum evento encontrado.')
     await ctx.send(embed=embed(e))
 async def state(ctx,closed):
     async with lock:
-        e=event()
+        e=current_event()
         if not e: return await ctx.send('Nenhum evento encontrado.')
         with db: db.execute('UPDATE events SET closed=? WHERE id=?',(closed,e['id']))
         await refresh(e)
@@ -218,6 +222,57 @@ async def reabrir(ctx): await state(ctx,0)
 @gvg_allowed()
 async def historico(ctx):
     rows=db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 15'); await ctx.send('\n'.join(f"#{e['id']} • {fmt(e['sat'])} e {fmt(e['sun'])} • {len(users(e['id']))} jogadores" for e in rows) or 'Sem histórico.')
+def clear_event(e):
+    with db:
+        db.execute('INSERT OR REPLACE INTO config VALUES(?,?)',('gvg_skip_week',e['week']))
+        db.execute('INSERT OR REPLACE INTO config VALUES(?,?)',('gvg_last_id',str(max(e['id'],int(get('gvg_last_id','0'))))))
+        db.execute('DELETE FROM signups WHERE event=?',(e['id'],))
+        db.execute('DELETE FROM events WHERE id=?',(e['id'],))
+
+class ClearView(discord.ui.View):
+    def __init__(self,ctx,e):
+        super().__init__(timeout=60); self.owner=ctx.author.id; self.eid=e['id']; self.message=None
+    async def interaction_check(self,i):
+        ids=get('gvg_admin_roles')
+        allowed=i.guild_id==GUILD_ID and i.user.id==self.owner and any((str(r.id) in ids.split(',') if ids else r.name=='Comandante') for r in i.user.roles)
+        if not allowed: await i.response.send_message('Sem permissão.',ephemeral=True)
+        return allowed
+    async def on_timeout(self):
+        if self.message:
+            try: await self.message.edit(content='Confirmação expirada.',view=None)
+            except discord.HTTPException: pass
+    @discord.ui.button(label='Confirmar exclusão',style=discord.ButtonStyle.danger)
+    async def confirm(self,i,button):
+        await i.response.defer()
+        async with lock:
+            e=current_event()
+            if not e or e['id']!=self.eid:
+                await i.edit_original_response(content='Evento não está mais disponível.',view=None); self.stop(); return
+            warning=''
+            if e['message']:
+                try:
+                    c=await gvg.fetch_channel(int(e['channel'])); await c.get_partial_message(int(e['message'])).delete()
+                except discord.NotFound: pass
+                except discord.HTTPException: warning=' Não consegui excluir a mensagem antiga; remova-a manualmente.'
+            clear_event(e)
+        await i.edit_original_response(content='Guerra da semana limpa. Use #gvg publicar para recriar.'+warning,view=None); self.stop()
+    @discord.ui.button(label='Cancelar',style=discord.ButtonStyle.secondary)
+    async def cancel(self,i,button):
+        await i.response.edit_message(content='Limpeza cancelada.',view=None); self.stop()
+
+@group.command()
+@gvg_allowed()
+async def limpar(ctx):
+    e=current_event()
+    if not e: return await ctx.send('Nenhuma guerra cadastrada nesta semana.')
+    v=ClearView(ctx,e)
+    v.message=await ctx.send(f"**Limpar guerra da semana?**\n{fmt(e['sat'])} e {fmt(e['sun'])} • {len(users(e['id']))} inscritos. Todas as inscrições desta semana serão excluídas permanentemente.",view=v)
+
+from rpg import install_rpg
+install_rpg(gvg,db)
+from economy import setup, settle
+setup(db,dates()[0])
+
 @gvg.command()
 async def ping(ctx): await ctx.send(f'Online! Latência: {gvg.latency*1000:.0f} ms')
 @gvg.event
