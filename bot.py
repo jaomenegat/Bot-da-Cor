@@ -12,6 +12,8 @@ GUILD=discord.Object(id=GUILD_ID)
 TOKEN=os.environ['DISCORD_TOKEN']
 db=sqlite3.connect('gvg.sqlite'); db.row_factory=sqlite3.Row
 db.executescript('''CREATE TABLE IF NOT EXISTS config(k TEXT PRIMARY KEY,v TEXT); CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,week TEXT UNIQUE,sat TEXT,sun TEXT,channel TEXT,message TEXT,closed INTEGER DEFAULT 0); CREATE TABLE IF NOT EXISTS signups(event INTEGER,user TEXT,sat INTEGER,sun INTEGER,PRIMARY KEY(event,user));''')
+if 'layout' not in {r[1] for r in db.execute('PRAGMA table_info(events)')}:
+    with db: db.execute('ALTER TABLE events ADD COLUMN layout INTEGER DEFAULT 1')
 def get(k,default=None):
     r=db.execute('SELECT v FROM config WHERE k=?',(k,)).fetchone(); return r[0] if r else default
 def put(k,v):
@@ -59,18 +61,44 @@ class Signup(discord.ui.View):
                 else: db.execute('DELETE FROM signups WHERE event=? AND user=?',(self.eid,uid))
             await i.followup.send('Você está inscrito para '+('sábado e domingo' if a and b else 'sábado' if a else 'domingo')+'.' if a or b else 'Inscrição cancelada.',ephemeral=True)
             await refresh(e)
+class SignupV2(discord.ui.LayoutView):
+    def __init__(self,e):
+        super().__init__(timeout=None); self.eid=e['id']; u=users(self.eid)
+        a=sum(x['sat'] for x in u); b=sum(x['sun'] for x in u)
+        c=discord.ui.Container(accent_colour=int(get('cor','#bd303b').lstrip('#'),16))
+        role=get('role')
+        if role: c.add_item(discord.ui.TextDisplay(f'<@&{role}>'))
+        if get('banner'): c.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(get('banner'))))
+        c.add_item(discord.ui.TextDisplay('## ⚔ GUERRA DE GUILDAS | GvG\nSelecione os dias em que você estará disponível para a guerra desta semana.'))
+        c.add_item(discord.ui.Separator())
+        c.add_item(discord.ui.TextDisplay(f"**SÁBADO — {fmt(e['sat'])}** · 21:30\n**{a} inscritos**\n\n**DOMINGO — {fmt(e['sun'])}** · 21:30\n**{b} inscritos**"))
+        c.add_item(discord.ui.Separator())
+        c.add_item(discord.ui.TextDisplay(('🔒 **Inscrições encerradas**' if e['closed'] else '🟢 **Inscrições abertas**')+'\nOs times serão organizados pelo comando no dia da guerra.'))
+        for entries in [[('sat',f'Sábado · {a}',discord.ButtonStyle.success),('sun',f'Domingo · {b}',discord.ButtonStyle.primary)],[('both','Ambos os dias',discord.ButtonStyle.secondary),('cancel','Cancelar inscrição',discord.ButtonStyle.danger)]]:
+            row=discord.ui.ActionRow()
+            for action,label,style in entries:
+                button=discord.ui.Button(label=label,style=style,custom_id=f'gvg:{self.eid}:{action}',disabled=bool(e['closed']))
+                async def callback(i,action=action): await self.handle(i,action)
+                button.callback=callback; row.add_item(button)
+            c.add_item(row)
+        c.add_item(discord.ui.TextDisplay(f"-# Guild Manager • Evento #{self.eid}"))
+        self.add_item(c)
+    handle=Signup.handle
+
+def signup_view(e): return SignupV2(e) if e['layout']==2 else Signup(e)
+
 class GVG(commands.Bot):
     async def setup_hook(self):
         for e in db.execute('SELECT * FROM events WHERE message IS NOT NULL'):
             try:
-                self.add_view(Signup(e),message_id=int(e['message']))
+                self.add_view(signup_view(e),message_id=int(e['message']))
             except Exception:
                 logging.exception('Falha ao restaurar evento %s', e['id'])
         schedule.start(); heartbeat.start()
 gvg=GVG(command_prefix="#", intents=intents, help_command=None, case_insensitive=True)
 @gvg.event
 async def on_ready():
-    print(f'Bot GvG v2.1.2: {gvg.user}', flush=True)
+    print(f'Bot GvG v2.2.0: {gvg.user}', flush=True)
     if get('rainbow','1')=='1' and not rainbow.is_running(): rainbow.start()
 @gvg.event
 async def on_message(message):
@@ -91,19 +119,22 @@ async def on_message(message):
 
 async def refresh(e):
     if not e['message']: return
-    c=await gvg.fetch_channel(int(e['channel'])); m=await c.fetch_message(int(e['message'])); e=event(e['id']); await m.edit(embed=embed(e),view=Signup(e))
-async def publish():
+    c=await gvg.fetch_channel(int(e['channel'])); m=await c.fetch_message(int(e['message'])); e=event(e['id']); 
+    if e['layout']==2: await m.edit(view=SignupV2(e),allowed_mentions=discord.AllowedMentions.none())
+    else: await m.edit(embed=embed(e),view=Signup(e),allowed_mentions=discord.AllowedMentions.none())
+async def publish(manual=False):
     async with lock:
         week,sat,sun=dates(); channel=get('channel')
         if not channel: return 'Configure o canal primeiro com #gvg configurar.'
         e=db.execute('SELECT * FROM events WHERE week=?',(week,)).fetchone()
-        if e and e['message']: return 'A inscrição desta semana já foi publicada.'
+        if e and e['message'] and (not manual or e['layout']==2): return 'A inscrição desta semana já foi publicada.'
         if not e:
             with db: db.execute('UPDATE events SET closed=1 WHERE week<>?',(week,))
             with db: db.execute('INSERT INTO events(week,sat,sun,channel) VALUES(?,?,?,?)',(week,sat,sun,channel))
             e=db.execute('SELECT * FROM events WHERE week=?',(week,)).fetchone()
-        c=await gvg.fetch_channel(int(e['channel'])); role=get('role'); m=await c.send(content=f'<@&{role}>' if role else None,embed=embed(e),view=Signup(e),allowed_mentions=discord.AllowedMentions(everyone=False,users=False,roles=[discord.Object(id=int(role))] if role else False))
-        with db: db.execute('UPDATE events SET message=? WHERE id=?',(str(m.id),e['id']))
+        c=await gvg.fetch_channel(int(channel)); role=get('role')
+        m=await c.send(view=SignupV2(e),allowed_mentions=discord.AllowedMentions(everyone=False,users=False,roles=[discord.Object(id=int(role))] if role else False))
+        with db: db.execute('UPDATE events SET message=?,channel=?,layout=2 WHERE id=?',(str(m.id),str(channel),e['id']))
         return 'Inscrição publicada!'
 @tasks.loop(seconds=30)
 async def schedule():
@@ -116,13 +147,20 @@ async def heartbeat():
     await gvg.wait_until_ready()
     try: await gvg.fetch_user(gvg.user.id); print('Discord API OK')
     except Exception: logging.exception('Heartbeat')
+def gvg_allowed():
+    async def predicate(ctx):
+        if not ctx.guild or ctx.guild.id!=GUILD_ID: return False
+        ids=get('gvg_admin_roles')
+        return any(str(r.id) in ids.split(',') for r in ctx.author.roles) if ids else any(r.name=='Comandante' for r in ctx.author.roles)
+    return commands.check(predicate)
+
 @gvg.group(name='gvg', invoke_without_command=True)
-@commands.has_guild_permissions(manage_guild=True)
+@gvg_allowed()
 async def group(ctx):
-    await ctx.send('**Comandos GvG**\n`#gvg configurar #canal @cargo [banner] [cor]`\n`#gvg publicar` · `#gvg inscritos [evento]` · `#gvg painel`\n`#gvg encerrar` · `#gvg reabrir` · `#gvg exportar [evento]` · `#gvg historico`')
+    await ctx.send('**Comandos GvG**\n`#gvg configurar #canal @cargo [banner] [cor]`\n`#gvg publicar` · `#gvg inscritos [evento]` · `#gvg painel`\n`#gvg encerrar` · `#gvg reabrir` · `#gvg exportar [evento]` · `#gvg historico` · `#gvg permissoes @Cargo`')
 
 @group.command()
-@commands.has_guild_permissions(manage_guild=True)
+@gvg_allowed()
 async def configurar(ctx, canal: discord.TextChannel, cargo: discord.Role, banner: str=None, cor: str=None):
     import re
     if banner and re.fullmatch(r'#[0-9a-fA-F]{6}',banner) and cor is None: cor,banner=banner,None
@@ -133,24 +171,32 @@ async def configurar(ctx, canal: discord.TextChannel, cargo: discord.Role, banne
     if cor: put('cor',cor)
     await ctx.send('Configuração salva.')
 @group.command()
-@commands.has_guild_permissions(manage_guild=True)
-async def publicar(ctx): await ctx.send(await publish())
+@gvg_allowed()
+async def permissoes(ctx, *cargos: discord.Role):
+    if not cargos: return await ctx.send('Uso: #gvg permissoes @Cargo [@OutroCargo]')
+    if any(r.is_default() or r.managed for r in cargos): return await ctx.send('Cargo inválido.')
+    if not any(r in ctx.author.roles for r in cargos): return await ctx.send('Mantenha pelo menos um cargo seu para evitar perder acesso.')
+    put('gvg_admin_roles',','.join(str(r.id) for r in cargos))
+    await ctx.send('Permissões GvG atualizadas.')
+@group.command()
+@gvg_allowed()
+async def publicar(ctx): await ctx.send(await publish(manual=True))
 def csvfile(e):
     s=io.StringIO(); w=csv.writer(s); w.writerow(['Discord ID','Sabado','Domingo']); w.writerows((u['user'],'Sim' if u['sat'] else 'Nao','Sim' if u['sun'] else 'Nao') for u in users(e['id'])); return discord.File(io.BytesIO(s.getvalue().encode('utf-8-sig')),filename=f"gvg-{e['week']}.csv")
 @group.command()
-@commands.has_guild_permissions(manage_guild=True)
+@gvg_allowed()
 async def inscritos(ctx, evento:int=None):
     e=event(evento)
     if not e: return await ctx.send('Nenhum evento encontrado.')
     u=users(e['id']); msg='\n\n'.join('**'+label+'**\n'+('\n'.join(f"<@{x['user']}>" for x in u if x[k]) or 'Nenhum inscrito') for k,label in [('sat','Sábado'),('sun','Domingo')]); await ctx.send(msg,allowed_mentions=discord.AllowedMentions.none()) if len(msg)<1900 else await ctx.send('Lista extensa:',file=csvfile(e))
 @group.command()
-@commands.has_guild_permissions(manage_guild=True)
+@gvg_allowed()
 async def exportar(ctx, evento:int=None):
     e=event(evento)
     if not e: return await ctx.send('Nenhum evento encontrado.')
     await ctx.send(file=csvfile(e))
 @group.command()
-@commands.has_guild_permissions(manage_guild=True)
+@gvg_allowed()
 async def painel(ctx):
     e=event()
     if not e: return await ctx.send('Nenhum evento encontrado.')
@@ -163,13 +209,13 @@ async def state(ctx,closed):
         await refresh(e)
     await ctx.send('Estado atualizado.')
 @group.command()
-@commands.has_guild_permissions(manage_guild=True)
+@gvg_allowed()
 async def encerrar(ctx): await state(ctx,1)
 @group.command()
-@commands.has_guild_permissions(manage_guild=True)
+@gvg_allowed()
 async def reabrir(ctx): await state(ctx,0)
 @group.command()
-@commands.has_guild_permissions(manage_guild=True)
+@gvg_allowed()
 async def historico(ctx):
     rows=db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 15'); await ctx.send('\n'.join(f"#{e['id']} • {fmt(e['sat'])} e {fmt(e['sun'])} • {len(users(e['id']))} jogadores" for e in rows) or 'Sem histórico.')
 @gvg.command()
