@@ -49,7 +49,7 @@ class Signup(discord.ui.View):
             async def callback(i,action=action): await self.handle(i,action)
             button.callback=callback; self.add_item(button)
     async def handle(self,i,action):
-        await i.response.defer(ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
         async with lock:
             e=event(self.eid)
             if i.guild_id!=GUILD_ID or not e or e['week']!=dates()[0] or e['closed'] or str(i.message.id)!=e['message']: return await i.followup.send('Inscrição indisponível.',ephemeral=True)
@@ -97,10 +97,11 @@ class GVG(commands.Bot):
             except Exception:
                 logging.exception('Falha ao restaurar evento %s', e['id'])
         schedule.start(); heartbeat.start()
+        await start_events()
 gvg=GVG(command_prefix="#", intents=intents, help_command=None, case_insensitive=True)
 @gvg.event
 async def on_ready():
-    print(f'Bot GvG v1.0: {gvg.user}', flush=True)
+    print(f'Bot GvG v1.1: {gvg.user}', flush=True)
     if get('rainbow','1')=='1' and not rainbow.is_running(): rainbow.start()
 @gvg.event
 async def on_message(message):
@@ -121,7 +122,7 @@ async def on_message(message):
 
 async def refresh(e):
     if not e['message']: return
-    c=await gvg.fetch_channel(int(e['channel'])); m=await c.fetch_message(int(e['message'])); e=event(e['id']); 
+    c=gvg.get_channel(int(e['channel'])) or await gvg.fetch_channel(int(e['channel'])); m=c.get_partial_message(int(e['message'])); e=event(e['id']); 
     if e['layout']==2: await m.edit(view=SignupV2(e),allowed_mentions=discord.AllowedMentions.none())
     else: await m.edit(embed=embed(e),view=Signup(e),allowed_mentions=discord.AllowedMentions.none())
 async def publish(manual=False):
@@ -267,6 +268,9 @@ async def limpar(ctx):
     if not e: return await ctx.send('Nenhuma guerra cadastrada nesta semana.')
     v=ClearView(ctx,e)
     v.message=await ctx.send(f"**Limpar guerra da semana?**\n{fmt(e['sat'])} e {fmt(e['sun'])} • {len(users(e['id']))} inscritos. Todas as inscrições desta semana serão excluídas permanentemente.",view=v)
+
+from guild_events import install_events
+start_events=install_events(gvg,db,GUILD_ID)
 
 from rpg import install_rpg
 install_rpg(gvg,db)
