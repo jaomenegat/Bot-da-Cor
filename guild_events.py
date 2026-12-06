@@ -179,7 +179,7 @@ def install_events(bot,db,guild_id):
                 b.callback=bb; self.add_item(b)
             else:
                 b=discord.ui.Button(label='Notificar cargo: não',row=0)
-                async def ping(i): self.role='' if self.role else str(PING); b.label='Notificar cargo: '+('sim' if self.role else 'não'); await i.response.edit_message(view=self)
+                async def ping(i,button=b): self.role='' if self.role else str(PING); button.label='Notificar cargo: '+('sim' if self.role else 'não'); await i.response.edit_message(view=self)
                 b.callback=ping; self.add_item(b)
             b=discord.ui.Button(label='Configurar detalhes',style=discord.ButtonStyle.success,row=4)
             async def details(i):
@@ -191,7 +191,7 @@ def install_events(bot,db,guild_id):
             if self.allowed(i): return True
             await i.response.send_message('Sem permissão.',ephemeral=True); return False
     @bot.group(name='evento',invoke_without_command=True)
-    async def event_group(ctx): await ctx.send('**Eventos da guilda**\n`#evento criar` (comunidade) · `#evento criar oficial` · `#evento listar` · `#evento cancelar ID_OCORRENCIA`\nAdministração: `#evento permissoes` · `#evento canal #canal` · `#evento pausar ID` · `#evento retomar ID` · `#evento editar ID`')
+    async def event_group(ctx): await ctx.send('**Eventos da guilda**\n`#evento criar` (comunidade) · `#evento criar oficial` · `#evento listar` · `#evento cancelar ID`\nAdministração: `#evento permissoes` · `#evento canal #canal` · `#evento pausar ID` · `#evento retomar ID` · `#evento editar ID`')
     @event_group.command(name='criar')
     async def create(ctx,tipo='comunidade'):
         off=tipo.lower()=='oficial'
@@ -239,13 +239,31 @@ def install_events(bot,db,guild_id):
     @event_group.command(name='retomar')
     async def resume_cmd(ctx,tid:int): await pause(ctx,tid,0)
     @event_group.command(name='cancelar')
-    async def cancel(ctx,oid:int):
+    async def cancel(ctx,tid:int):
         async with lock:
-            o=occurrence(oid); t=template(o['template']) if o else None
-            if not t or not can_manage(ctx.author,t): return await ctx.send('Sem permissão ou ocorrência inexistente.')
-            with db: db.execute("UPDATE ge_occurrences SET status='cancelled' WHERE id=?",(oid,))
-            await refresh(occurrence(oid))
-        await ctx.send('Ocorrência cancelada.')
+            t=template(tid)
+            if not t or not can_manage(ctx.author,t): return await ctx.send('Sem permissão ou evento inexistente.')
+            n=now()
+            o=db.execute("SELECT * FROM ge_occurrences WHERE template=? AND status IN ('published','pending','sending') AND at>=? ORDER BY at LIMIT 1",(tid,(n-SIGNUP_GRACE).isoformat())).fetchone()
+            dt=datetime.fromisoformat(t['next_at']) if t['next_at'] else None
+            while dt and dt<n-timedelta(minutes=5): dt=next_date(dt,t['freq'],t['days'])
+            if o and (dt is None or datetime.fromisoformat(o['at'])<=dt):
+                target=datetime.fromisoformat(o['at'])
+            elif dt:
+                target=dt; o=None
+            else: return await ctx.send('Nenhuma ocorrência ativa ou futura para cancelar.')
+            with db:
+                db.execute("INSERT OR IGNORE INTO ge_occurrences(template,at,channel,status) VALUES(?,?,?,'cancelled')",(tid,target.isoformat(),t['channel']))
+                db.execute("UPDATE ge_occurrences SET status='cancelled' WHERE template=? AND at=?",(tid,target.isoformat()))
+                if t['next_at'] and datetime.fromisoformat(t['next_at'])<=target:
+                    following=next_date(target,t['freq'],t['days'])
+                    db.execute('UPDATE ge_templates SET next_at=? WHERE id=?',(following.isoformat() if following else None,tid))
+            if o and o['message']:
+                try: await refresh(occurrence(o['id']))
+                except discord.HTTPException:
+                    logging.exception('Cancelamento de evento: falha ao atualizar mensagem')
+                    return await ctx.send('Ocorrência cancelada, mas não foi possível atualizar a mensagem original.')
+        await ctx.send('Ocorrência de '+target.strftime('%d/%m às %Hh%M')+' cancelada. As demais datas foram preservadas.')
     @event_group.command(name='editar')
     async def edit(ctx,tid:int):
         t=template(tid)
