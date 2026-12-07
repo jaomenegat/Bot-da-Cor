@@ -24,7 +24,7 @@ def current_event():
     return db.execute('SELECT * FROM events WHERE week=?',(dates()[0],)).fetchone()
 def users(id): return db.execute('SELECT * FROM signups WHERE event=? ORDER BY user',(id,)).fetchall()
 def dates():
-    d=datetime.now(ZoneInfo('America/Sao_Paulo')).date(); t=d-timedelta(days=(d.weekday()-1)%7); return t.isoformat(),(t+timedelta(days=4)).isoformat(),(t+timedelta(days=5)).isoformat()
+    t=datetime.fromisoformat(week_now()).date(); return t.isoformat(),(t+timedelta(days=5)).isoformat(),(t+timedelta(days=6)).isoformat()
 def fmt(s): return s[8:10]+'/'+s[5:7]
 intents=discord.Intents.default(); intents.message_content=True
 @tasks.loop(seconds=90)
@@ -127,7 +127,7 @@ async def refresh(e):
     else: await m.edit(embed=embed(e),view=Signup(e),allowed_mentions=discord.AllowedMentions.none())
 async def publish(manual=False):
     async with lock:
-        week,sat,sun=dates(); channel=get('channel')
+        week,sat,sun=dates(); settle(db,week); channel=get('channel')
         if not manual and get('gvg_skip_week')==week: return 'Publicação automática suspensa nesta semana.'
         if not channel: return 'Configure o canal primeiro com #gvg configurar.'
         e=db.execute('SELECT * FROM events WHERE week=?',(week,)).fetchone()
@@ -144,8 +144,7 @@ async def publish(manual=False):
 async def schedule():
     await gvg.wait_until_ready()
     try:
-        async with lock: settle(db,dates()[0])
-        if get('channel'): await publish()
+        await publish()
     except Exception: logging.exception('Agendamento')
 @tasks.loop(hours=1)
 async def heartbeat():
@@ -274,7 +273,7 @@ start_events=install_events(gvg,db,GUILD_ID)
 
 from rpg import install_rpg
 install_rpg(gvg,db)
-from economy import setup, settle
+from economy import setup, settle, week_now
 setup(db,dates()[0])
 
 @gvg.command()

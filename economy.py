@@ -16,5 +16,7 @@ def settle(db,week):
         db.execute('UPDATE events SET closed=1 WHERE week<?',(week,))
 
 def today(): return datetime.now(ZoneInfo('America/Sao_Paulo')).date()
-def week_now():
-    d=today(); return (d-timedelta(days=(d.weekday()-1)%7)).isoformat()
+def week_now(at=None):
+    at=at or datetime.now(ZoneInfo('America/Sao_Paulo'))
+    d=(at-timedelta(minutes=1)).date()
+    return (d-timedelta(days=d.weekday())).isoformat()
