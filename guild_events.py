@@ -22,6 +22,10 @@ def install_events(bot,db,guild_id):
     CREATE TABLE IF NOT EXISTS ge_templates(id INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT,official INTEGER,title TEXT,description TEXT,freq TEXT,days TEXT,next_at TEXT,lead INTEGER,capacity INTEGER,channel TEXT,role TEXT,banner TEXT,paused INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS ge_occurrences(id INTEGER PRIMARY KEY AUTOINCREMENT,template INTEGER,at TEXT,message TEXT,channel TEXT,status TEXT DEFAULT 'pending', UNIQUE(template,at));
     CREATE TABLE IF NOT EXISTS ge_signups(occ INTEGER,user TEXT,PRIMARY KEY(occ,user));''')
+    # 0 = active, 1 = paused, 2 = permanently deleted (history retained).
+    # Older releases used paused=1 and NULL next_at for deleted recurring events.
+    with db:
+        db.execute("UPDATE ge_templates SET paused=2 WHERE paused=1 AND next_at IS NULL AND freq IN ('daily','weekly')")
     lock=asyncio.Lock()
     def get(k,default=''): 
         r=db.execute('SELECT v FROM ge_config WHERE k=?',(k,)).fetchone(); return r[0] if r else default
@@ -33,7 +37,7 @@ def install_events(bot,db,guild_id):
     def community(u): return official(u) or get('community','all')=='all' or has(u,'community')
     def template(t): return db.execute('SELECT * FROM ge_templates WHERE id=?',(t,)).fetchone()
     def occurrence(o): return db.execute('SELECT * FROM ge_occurrences WHERE id=?',(o,)).fetchone()
-    def can_manage(u,t): return official(u) or (not t['official'] and str(u.id)==t['owner'] and community(u))
+    def can_manage(u,t): return t['paused']!=2 and (official(u) or (not t['official'] and str(u.id)==t['owner'] and community(u)))
     def clean(s): return discord.utils.escape_markdown(discord.utils.escape_mentions(s))
     class Panel(discord.ui.LayoutView):
         def __init__(self,t,o,ping=False):
@@ -71,7 +75,7 @@ def install_events(bot,db,guild_id):
                         await i.response.defer(ephemeral=True,thinking=True)
                         async with lock:
                             current=occurrence(oid); tt=template(current['template']) if current else None
-                            if not tt or i.guild_id!=guild_id or current['status']!='published' or str(i.message.id)!=current['message'] or signup_deadline(current['at'])<=now(): return await i.followup.send('Inscrições encerradas.',ephemeral=True)
+                            if not tt or tt['paused']==2 or i.guild_id!=guild_id or current['status']!='published' or str(i.message.id)!=current['message'] or signup_deadline(current['at'])<=now(): return await i.followup.send('Inscrições encerradas.',ephemeral=True)
                             uid=str(i.user.id); exists=db.execute('SELECT 1 FROM ge_signups WHERE occ=? AND user=?',(oid,uid)).fetchone()
                             if join and not exists and db.execute('SELECT COUNT(*) FROM ge_signups WHERE occ=?',(oid,)).fetchone()[0]>=tt['capacity']: return await i.followup.send('Evento lotado.',ephemeral=True)
                             with db:
@@ -222,7 +226,7 @@ def install_events(bot,db,guild_id):
     @event_group.command(name='listar')
     async def listing(ctx):
         lines=[]
-        for t in db.execute('SELECT * FROM ge_templates ORDER BY id DESC'):
+        for t in db.execute('SELECT * FROM ge_templates WHERE paused<>2 ORDER BY id DESC'):
             if can_manage(ctx.author,t):
                 lines.append(f"#{t['id']} · {clean(t['title'])} · {t['freq']} · "+('Pausado' if t['paused'] else t['next_at'] or 'Sem próximas datas'))
                 for o in db.execute("SELECT * FROM ge_occurrences WHERE template=? AND status IN ('published','sending')",(t['id'],)): lines.append(f"  Ocorrência {o['id']} · {o['at']} · {o['status']}")
@@ -281,7 +285,8 @@ def install_events(bot,db,guild_id):
                 await i.followup.send('Evento atualizado.',ephemeral=True)
         v=discord.ui.View(timeout=120); b=discord.ui.Button(label='Editar nome e descrição')
         async def cb(i):
-            if i.user.id!=ctx.author.id or not can_manage(i.user,t): return await i.response.send_message('Sem permissão.',ephemeral=True)
+            current=template(tid)
+            if i.user.id!=ctx.author.id or not current or not can_manage(i.user,current): return await i.response.send_message('Sem permissão.',ephemeral=True)
             await i.response.send_modal(Edit())
         b.callback=cb; v.add_item(b); await ctx.send('Editar evento',view=v)
     @event_group.command(name='excluir')
@@ -290,12 +295,12 @@ def install_events(bot,db,guild_id):
             t=template(tid)
             if not t or not can_manage(ctx.author,t): return await ctx.send('Sem permissão ou evento inexistente.')
             with db:
-                db.execute('UPDATE ge_templates SET paused=1,next_at=NULL WHERE id=?',(tid,))
+                db.execute('UPDATE ge_templates SET paused=2,next_at=NULL WHERE id=?',(tid,))
                 db.execute("UPDATE ge_occurrences SET status='cancelled' WHERE template=? AND status IN ('published','pending','sending')",(tid,))
             for o in db.execute("SELECT * FROM ge_occurrences WHERE template=? AND status='cancelled' AND at>?",(tid,(now()-SIGNUP_GRACE).isoformat())).fetchall():
                 try: await refresh(o)
                 except discord.HTTPException: logging.exception('Cancelamento de evento')
-        await ctx.send('Evento desativado definitivamente; histórico preservado.')
+        await ctx.send('Evento excluído definitivamente; histórico preservado.')
     async def start():
         for o in db.execute("SELECT * FROM ge_occurrences WHERE status='published' AND at>?",((now()-SIGNUP_GRACE).isoformat(),)).fetchall():
             t=template(o['template'])
