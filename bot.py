@@ -192,7 +192,7 @@ def csvfile(e):
 async def inscritos(ctx, evento:int=None):
     e=event(evento) if evento is not None else current_event()
     if not e: return await ctx.send('Nenhum evento encontrado.')
-    u=users(e['id']); msg='\n\n'.join('**'+label+'**\n'+('\n'.join(f"<@{x['user']}>" for x in u if x[k]) or 'Nenhum inscrito') for k,label in [('sat','Sábado'),('sun','Domingo')]); await ctx.send(msg,allowed_mentions=discord.AllowedMentions.none()) if len(msg)<1900 else await ctx.send('Lista extensa:',file=csvfile(e))
+    u=users(e['id']); msg='\n\n'.join('**'+label+' — '+str(sum(bool(x[k]) for x in u))+' inscritos**\n'+('\n'.join(f"<@{x['user']}>" for x in u if x[k]) or 'Nenhum inscrito') for k,label in [('sat','Sábado'),('sun','Domingo')]); await ctx.send(msg,allowed_mentions=discord.AllowedMentions.none()) if len(msg)<1900 else await ctx.send(f"Sábado — {sum(bool(x['sat']) for x in u)} inscritos | Domingo — {sum(bool(x['sun']) for x in u)} inscritos",file=csvfile(e))
 @group.command()
 @gvg_allowed()
 async def exportar(ctx, evento:int=None):

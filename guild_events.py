@@ -40,6 +40,10 @@ def install_events(bot,db,guild_id):
     # Older releases used paused=1 and NULL next_at for deleted recurring events.
     with db:
         db.execute("UPDATE ge_templates SET paused=2 WHERE paused=1 AND next_at IS NULL AND freq IN ('daily','weekly')")
+    with db:
+        if 'removed' not in {r[1] for r in db.execute('PRAGMA table_info(ge_occurrences)')}:
+            db.execute('ALTER TABLE ge_occurrences ADD COLUMN removed INTEGER NOT NULL DEFAULT 0')
+    with db: db.execute('CREATE TABLE IF NOT EXISTS ge_previews(message TEXT PRIMARY KEY,channel TEXT,expires TEXT)')
     lock=asyncio.Lock()
     def get(k,default=''): 
         r=db.execute('SELECT v FROM ge_config WHERE k=?',(k,)).fetchone(); return r[0] if r else default
@@ -103,7 +107,7 @@ def install_events(bot,db,guild_id):
             else: c.add_item(discord.ui.TextDisplay('**Participação livre**'))
             c.add_item(discord.ui.TextDisplay("-# Guild Manager • "+("Agenda da Guilda" if t['official'] else "Eventos da comunidade"))); self.add_item(c)
     async def refresh(o):
-        if o['message']:
+        if o['message'] and not o['removed']:
             ch=bot.get_channel(int(o['channel'])) or await bot.fetch_channel(int(o['channel']))
             await ch.get_partial_message(int(o['message'])).edit(view=Panel(template(o['template']),o),allowed_mentions=discord.AllowedMentions.none())
     @tasks.loop(seconds=30)
@@ -141,26 +145,45 @@ def install_events(bot,db,guild_id):
                 if template(o['template'])['capacity']:
                     try: await refresh(occurrence(o['id']))
                     except Exception: logging.exception('Encerramento de evento')
+            for o in db.execute("SELECT * FROM ge_occurrences WHERE removed=0 AND message IS NOT NULL AND message<>'' AND at<=?",((now()-timedelta(hours=1)).isoformat(),)).fetchall():
+                try:
+                    if o['message']==get('community_panel'): continue
+                    ch=bot.get_channel(int(o['channel'])) or await bot.fetch_channel(int(o['channel']))
+                    await ch.get_partial_message(int(o['message'])).delete()
+                except discord.NotFound:
+                    pass
+                except Exception:
+                    logging.exception('Limpeza de evento %s',o['id']); continue
+                with db: db.execute('UPDATE ge_occurrences SET removed=1 WHERE id=?',(o['id'],))
+            for preview in db.execute('SELECT * FROM ge_previews WHERE expires<=?',(now().isoformat(),)).fetchall():
+                try:
+                    ch=bot.get_channel(int(preview['channel'])) or await bot.fetch_channel(int(preview['channel']))
+                    await ch.get_partial_message(int(preview['message'])).delete()
+                except discord.NotFound: pass
+                except Exception:
+                    logging.exception('Limpeza de prévia'); continue
+                with db: db.execute('DELETE FROM ge_previews WHERE message=?',(preview['message'],))
     class CreateModal(discord.ui.Modal):
         def __init__(self,v):
             super().__init__(title='Configurar evento'); self.v=v
             self.name=discord.ui.TextInput(label='Nome',max_length=100); self.desc=discord.ui.TextInput(label='Descrição',style=discord.TextStyle.paragraph,max_length=700,required=False)
             self.freq=v.freq; self.days=list(v.days)
             self.when=discord.ui.TextInput(label='Horário (HH:MM)' if self.freq!='once' else 'Data e hora (DD/MM/AAAA HH:MM)',max_length=5 if self.freq!='once' else 16)
-            self.lead=discord.ui.TextInput(label='Antecedência (min; 0 = já se único)',default='0',max_length=5)
-            self.cap=discord.ui.TextInput(label='Vagas (0 = apenas aviso; máximo 50)',default='0',max_length=2)
+            self.lead=discord.ui.TextInput(label='Publicar quantos minutos antes?',placeholder='60 = 1h antes; '+('0 = agora' if self.freq=='once' else '0 = no horário'),default='0',max_length=5)
+            self.cap=discord.ui.TextInput(label='Vagas (0 a 50)' if v.is_official else 'Vagas (1 a 50)',placeholder='0 = aviso sem inscrições' if v.is_official else 'Informe de 1 a 50 participantes',default='0' if v.is_official else '',max_length=2)
             for x in (self.name,self.desc,self.when,self.lead,self.cap): self.add_item(x)
         async def on_submit(self,i):
             await i.response.defer(ephemeral=True,thinking=True); v=self.v
             if v.is_finished() or not v.allowed(i): return await i.followup.send('Sem permissão.',ephemeral=True)
             try:
                 dt=next_slot(self.when.value,self.freq,self.days,now()); lead=int(self.lead.value); cap=int(self.cap.value)
-                if dt<=now() or not 0<=lead<=10080 or not 0<=cap<=50: raise ValueError()
+                if dt<=now() or not 0<=lead<=10080 or not (0 if v.is_official else 1)<=cap<=50: raise ValueError()
                 if v.freq=='weekly' and str(dt.weekday()) not in v.days: raise ValueError()
                 if v.freq=='daily' and lead>=1440 or v.freq=='weekly' and lead>=1440 and len(v.days)>1: raise ValueError()
             except ValueError: return await i.followup.send('Data, antecedência ou vagas inválidas. A data inicial deve coincidir com um dia selecionado. Eventos diários ou semanais com vários dias exigem antecedência menor que 24h.',ephemeral=True)
             async with lock:
                 if v.is_finished() or v.freq!=self.freq or v.days!=self.days: return await i.followup.send('Formulário expirado ou opções alteradas.',ephemeral=True)
+                if not v.allowed(i): return await i.followup.send('Sem permissão.',ephemeral=True)
                 if not v.is_official and db.execute("SELECT COUNT(*) FROM ge_templates t WHERE owner=? AND official=0 AND paused=0 AND (next_at IS NOT NULL OR EXISTS(SELECT 1 FROM ge_occurrences o WHERE o.template=t.id AND o.status='published' AND o.at>?))",(str(i.user.id),(now()-SIGNUP_GRACE).isoformat())).fetchone()[0]>=2: return await i.followup.send('Limite de dois eventos ativos.',ephemeral=True)
                 channel=v.channel if v.is_official else get('channel')
                 if not channel: return await i.followup.send('Canal da comunidade ainda não configurado.',ephemeral=True)
@@ -169,8 +192,8 @@ def install_events(bot,db,guild_id):
                     cur=db.execute('INSERT INTO ge_templates(owner,official,title,description,freq,days,next_at,lead,capacity,channel,role,banner) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(str(i.user.id),int(v.is_official),self.name.value,self.desc.value,v.freq,','.join(v.days),dt.isoformat(),lead if lead else (max(1,int((dt-now()).total_seconds()/60)+1) if v.freq=='once' else 0),cap,channel,v.role if v.is_official else str(PING) if v.role else '',v.banner if v.is_official else ''))
                 v.stop(); await i.followup.send(f'Evento #{cur.lastrowid} criado. Publicação automática conforme horário configurado.',ephemeral=True)
     class Wizard(discord.ui.View):
-        def __init__(self,ctx,is_official):
-            super().__init__(timeout=300); self.owner=ctx.author.id; self.is_official=is_official; self.freq='once'; self.days=[]; self.channel=str(ctx.channel.id); self.role=''; self.banner=''
+        def __init__(self,user,channel_id,is_official):
+            super().__init__(timeout=300); self.owner=user.id; self.is_official=is_official; self.freq='once'; self.days=[]; self.channel=str(channel_id); self.role=''; self.banner=''
             if is_official:
                 s=discord.ui.Select(placeholder='Frequência (padrão: único)',options=[discord.SelectOption(label=l,value=k) for k,l in [('once','Único'),('daily','Diário'),('weekly','Semanal')]],row=0)
                 async def f(i): self.freq=s.values[0]; await i.response.defer()
@@ -210,17 +233,74 @@ def install_events(bot,db,guild_id):
         async def interaction_check(self,i):
             if self.allowed(i): return True
             await i.response.send_message('Sem permissão.',ephemeral=True); return False
-    @bot.group(name='evento',invoke_without_command=True)
-    async def event_group(ctx): await ctx.send('**Eventos da guilda**\n`#evento criar` (comunidade) · `#evento criar oficial` · `#evento listar` · `#evento cancelar ID`\nAdministração: `#evento permissoes` · `#evento canal #canal` · `#evento pausar ID` · `#evento retomar ID` · `#evento editar ID` · `#evento excluir ID` · `#evento teste ID`')
+    def creation(user,channel_id,is_official):
+        if not (official(user) if is_official else community(user)): return None
+        return Wizard(user,channel_id,is_official)
+    def creation_text(off):
+        return '**Criar evento '+('oficial' if off else 'da comunidade')+'**\nConfigure as opções e abra os detalhes.'
+    class CommunityPanel(discord.ui.LayoutView):
+        def __init__(self,banner):
+            super().__init__(timeout=None)
+            c=discord.ui.Container(accent_colour=0xbd303b)
+            if banner: c.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(banner)))
+            c.add_item(discord.ui.TextDisplay('-# ✦ CENTRAL DE EVENTOS\n# Eventos da Comunidade\nReúna seus companheiros de guilda, organize atividades e explore o Jianghu em grupo!'))
+            c.add_item(discord.ui.Separator())
+            c.add_item(discord.ui.TextDisplay('**Como criar um evento?**\nClique no botão abaixo, escolha a notificação e preencha os detalhes.\n\n• Até 2 eventos ativos por membro.\n• De 1 a 50 vagas por evento.\n• Anúncios removidos uma hora após o horário marcado.'))
+            c.add_item(discord.ui.Separator())
+            row=discord.ui.ActionRow()
+            b=discord.ui.Button(label='Criar evento',style=discord.ButtonStyle.success,custom_id='ge:community:create')
+            async def cb(i):
+                if i.guild_id!=guild_id or str(i.message.id)!=get('community_panel') or str(i.channel_id)!=get('channel'):
+                    return await i.response.send_message('Painel desatualizado.',ephemeral=True)
+                v=creation(i.user,i.channel_id,False)
+                if v is None: return await i.response.send_message('Sem permissão.',ephemeral=True)
+                await i.response.send_message(creation_text(False),view=v,ephemeral=True)
+            b.callback=cb; row.add_item(b); c.add_item(row)
+            c.add_item(discord.ui.TextDisplay('-# Gerente da Guilda • Eventos da Comunidade')); self.add_item(c)
+    @bot.group(name='evento' ,invoke_without_command=True)
+    async def event_group(ctx): await ctx.send('**Eventos da guilda**\n`#evento criar` (comunidade) · `#evento criar oficial` · `#evento listar` · `#evento cancelar ID`\nAdministração: `#evento permissoes` · `#evento canal #canal` · `#evento canalcomunidade #canal [banner]` · `#evento pausar ID` · `#evento retomar ID` · `#evento editar ID` · `#evento excluir ID` · `#evento teste ID`')
     @event_group.command(name='criar')
     async def create(ctx,tipo='comunidade'):
         off=tipo.lower()=='oficial'
-        if not (official(ctx.author) if off else community(ctx.author)): return await ctx.send('Sem permissão.')
-        await ctx.send('**Criar evento '+('oficial' if off else 'da comunidade')+'**\nConfigure as opções e abra os detalhes.',view=Wizard(ctx,off))
+        v=creation(ctx.author,ctx.channel.id,off)
+        if v is None: return await ctx.send('Sem permissão.')
+        await ctx.send(creation_text(off),view=v)
     @event_group.command(name='canal')
     async def channel(ctx,canal:discord.TextChannel):
         if not admin(ctx.author): return await ctx.send('Sem permissão.')
+        if get('community_panel'): return await ctx.send('Use #evento canalcomunidade #canal [banner] para mover ou atualizar o painel.')
         put('channel',canal.id); await ctx.send('Canal da comunidade configurado.')
+    @event_group.command(name='canalcomunidade')
+    async def community_channel(ctx,canal:discord.TextChannel,*,banner:str=''):
+        if not admin(ctx.author) or ctx.guild.id!=guild_id or canal.guild.id!=guild_id: return await ctx.send('Sem permissão.')
+        banner=banner.strip().strip('<>')
+        if banner and (len(banner)>500 or not re.fullmatch(r'https://\S+',banner)): return await ctx.send('Informe uma URL HTTPS de imagem válida.')
+        async with lock:
+            old_id=get('community_panel'); old_channel=get('community_panel_channel')
+            view=CommunityPanel(banner)
+            try:
+                m=None
+                if old_id and old_channel==str(canal.id):
+                    try: m=await canal.get_partial_message(int(old_id)).edit(view=view,allowed_mentions=discord.AllowedMentions.none())
+                    except discord.NotFound: pass
+                if m is None:
+                    m=await canal.send(view=view,allowed_mentions=discord.AllowedMentions.none())
+                if old_id and old_channel and old_channel!=str(canal.id):
+                    try:
+                        ch=bot.get_channel(int(old_channel)) or await bot.fetch_channel(int(old_channel))
+                        await ch.get_partial_message(int(old_id)).delete()
+                    except discord.NotFound: pass
+                    except discord.HTTPException:
+                        try: await m.delete()
+                        except discord.HTTPException: logging.exception('Falha ao desfazer novo painel')
+                        return await ctx.send('Não foi possível remover o painel antigo. Confira as permissões.')
+                with db:
+                    db.executemany('INSERT OR REPLACE INTO ge_config VALUES(?,?)', [('channel',str(canal.id)),('community_panel',str(m.id)),('community_panel_channel',str(canal.id)),('community_banner',banner)])
+                    db.execute('UPDATE ge_templates SET channel=? WHERE official=0 AND next_at IS NOT NULL AND paused<>2',(str(canal.id),))
+                    db.execute("UPDATE ge_occurrences SET channel=? WHERE status='pending' AND message IS NULL AND template IN (SELECT id FROM ge_templates WHERE official=0)",(str(canal.id),))
+            except discord.HTTPException:
+                logging.exception('Configuração do painel comunitário'); return await ctx.send('Não foi possível publicar ou atualizar o painel. Confira as permissões e o banner.')
+        await ctx.send('Painel da comunidade configurado.',delete_after=15)
     @event_group.command(name='permissoes')
     async def permissions(ctx):
         if not admin(ctx.author): return await ctx.send('Sem permissão.')
@@ -291,7 +371,8 @@ def install_events(bot,db,guild_id):
         o=db.execute("SELECT * FROM ge_occurrences WHERE template=? AND status='published' AND at>=? ORDER BY at LIMIT 1",(tid,now().isoformat())).fetchone()
         at=o['at'] if o else t['next_at']
         if not at: return await ctx.send('Evento sem data disponível para teste.')
-        await ctx.send(view=Panel(t,{'id':-tid,'at':at,'status':'published'},preview=True),allowed_mentions=discord.AllowedMentions.none())
+        m=await ctx.send(view=Panel(t,{'id':-tid,'at':at,'status':'published'},preview=True),allowed_mentions=discord.AllowedMentions.none())
+        with db: db.execute('INSERT INTO ge_previews VALUES(?,?,?)',(str(m.id),str(ctx.channel.id),(now()+timedelta(hours=1)).isoformat()))
     @event_group.command(name='editar')
     async def edit(ctx,tid:int):
         t=template(tid)
@@ -315,7 +396,7 @@ def install_events(bot,db,guild_id):
                 async with lock:
                     current=template(tid)
                     if i.user.id!=ctx.author.id or not current or not can_manage(i.user,current): return await i.followup.send('Sem permissão.',ephemeral=True)
-                    if any(current[k]!=self.original[k] for k in ('title','description','days','banner','next_at','paused')): return await i.followup.send('Evento alterado. Abra a edição novamente.',ephemeral=True)
+                    if any(current[k]!=self.original[k] for k in ('title','description','days','banner','next_at','paused','lead')): return await i.followup.send('Evento alterado. Abra a edição novamente.',ephemeral=True)
                     days=current['days']; banner=current['banner']; at=current['next_at']; changed=False
                     try:
                         if self.days is not None:
@@ -350,7 +431,33 @@ def install_events(bot,db,guild_id):
             current=template(tid)
             if i.user.id!=ctx.author.id or not current or not can_manage(i.user,current): return await i.response.send_message('Sem permissão.',ephemeral=True)
             await i.response.send_modal(Edit(current))
-        b.callback=cb; v.add_item(b); await ctx.send('Editar evento',view=v)
+        b.callback=cb; v.add_item(b)
+        class Lead(discord.ui.Modal,title='Editar antecedência'):
+            def __init__(self,current):
+                super().__init__(); self.original=current['lead']
+                self.value=discord.ui.TextInput(label='Publicar quantos minutos antes?',placeholder='60 = 1h antes; 0 = no horário',default=str(current['lead']),max_length=5)
+                if current['freq']=='once': self.value.placeholder='60 = 1h antes; 0 = agora'
+                self.add_item(self.value)
+            async def on_submit(self,i):
+                await i.response.defer(ephemeral=True,thinking=True)
+                async with lock:
+                    current=template(tid)
+                    if i.user.id!=ctx.author.id or not current or not can_manage(i.user,current): return await i.followup.send('Sem permissão.',ephemeral=True)
+                    if current['lead']!=self.original: return await i.followup.send('Antecedência alterada. Abra a edição novamente.',ephemeral=True)
+                    try:
+                        lead=int(self.value.value)
+                        if not 0<=lead<=10080 or (current['freq']=='daily' or current['freq']=='weekly' and len(current['days'].split(','))>1) and lead>=1440: raise ValueError()
+                    except ValueError: return await i.followup.send('Antecedência inválida. Use 0 a 10080 minutos; recorrências com vários dias exigem menos de 24h.',ephemeral=True)
+                    if current['freq']=='once' and lead==0 and current['next_at']:
+                        lead=max(1,int((datetime.fromisoformat(current['next_at'])-now()).total_seconds()/60)+1)
+                    with db: db.execute('UPDATE ge_templates SET lead=? WHERE id=?',(lead,tid))
+                await i.followup.send('Antecedência atualizada para próximas publicações. Anúncios já publicados permanecem intactos.',ephemeral=True)
+        lb=discord.ui.Button(label='Editar antecedência')
+        async def lead_cb(i):
+            current=template(tid)
+            if i.user.id!=ctx.author.id or not current or not can_manage(i.user,current): return await i.response.send_message('Sem permissão.',ephemeral=True)
+            await i.response.send_modal(Lead(current))
+        lb.callback=lead_cb; v.add_item(lb); await ctx.send('Editar evento',view=v)
     @event_group.command(name='excluir')
     async def delete(ctx,tid:int):
         async with lock:
@@ -367,5 +474,6 @@ def install_events(bot,db,guild_id):
         for o in db.execute("SELECT * FROM ge_occurrences WHERE status='published' AND at>?",((now()-SIGNUP_GRACE).isoformat(),)).fetchall():
             t=template(o['template'])
             if t['capacity'] and o['message']: bot.add_view(Panel(t,o),message_id=int(o['message']))
+        if get('community_panel'): bot.add_view(CommunityPanel(get('community_banner')),message_id=int(get('community_panel')))
         scheduler.start()
     return start
