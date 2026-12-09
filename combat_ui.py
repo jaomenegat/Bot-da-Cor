@@ -38,15 +38,15 @@ def install(bot,db,ensure,panel,footer):
     setup_consumables(db)
     active={}
     last_camp={}
-    from coop import install as install_coop
+    from coop import install as install_coop, room_active, training_active
     group_members=install_coop(bot,db,ensure,panel,SKILL_DESCRIPTIONS,active)
 
     @bot.command(name='treino')
     async def treino(ctx):
         if not await ensure(ctx): return
         uid=str(ctx.author.id)
-        if ctx.author.id in group_members: return await ctx.send('Você já está em um grupo.')
-        if uid in active: return await ctx.send('Você já tem um acampamento ativo. Use o painel ou aguarde expirar.')
+        if room_active(group_members.get(ctx.author.id)): return await ctx.send('Você já está em um grupo.')
+        if training_active(active,uid): return await ctx.send('Você já tem um acampamento ativo. Use o painel para continuar ou encerrar.')
         slots=gear.loadout(db,uid); primary=gear.info(db,uid,slots[1]) if 1 in slots else None
         if not primary: return await ctx.send('Equipe uma arma primária com #equipamentos.')
         data=[gear.info(db,uid,k) for k in slots.values()]; role=primary[1]
@@ -77,13 +77,17 @@ def install(bot,db,ensure,panel,footer):
 
         async def refresh():
             nonlocal current_view
-            if current_view: current_view.stop()
-            current_view=render()
             try:
+                if current_view: current_view.stop()
+                current_view=render()
                 await message.edit(view=current_view,allowed_mentions=discord.AllowedMentions.none())
                 return True
             except discord.HTTPException:
                 battle.finish('unavailable'); release(); return False
+            except Exception:
+                battle.finish('unavailable'); release()
+                logger.exception('Falha no painel do acampamento; liberando jogador')
+                return False
 
         def arm():
             nonlocal timer,deadline,deadline_wall
@@ -92,16 +96,28 @@ def install(bot,db,ensure,panel,footer):
             deadline_wall=int(time.time())+TURN_SECONDS
             turn=battle.turn
             async def expire():
-                await asyncio.sleep(max(0,deadline-time.monotonic()))
-                async with lock:
-                    if active.get(uid) is not battle or battle.done or battle.turn!=turn: return
-                    battle.finish('timeout'); release(); await refresh()
+                try:
+                    await asyncio.sleep(max(0,deadline-time.monotonic()))
+                    async with lock:
+                        if active.get(uid) is not battle or battle.done or battle.turn!=turn: return
+                        # No automatic attack or defense: resolve the missed turn normally.
+                        await advance(None)
+                except Exception:
+                    battle.finish('unavailable'); release()
+                    logger.exception('Falha no temporizador do acampamento; liberando jogador')
             timer=asyncio.create_task(expire())
+            battle._expiry_task=timer
 
         async def advance(action,target=None):
             nonlocal reward_text,selected_action,selected_target
             selected_action=selected_target=None
-            battle.resolve(action,target)
+            try:
+                battle.resolve(action,target)
+            except Exception:
+                battle.finish('unavailable'); release()
+                logger.exception('Falha no turno do acampamento; liberando jogador')
+                await refresh()
+                return
             if battle.done:
                 if battle.result=='victory':
                     try:

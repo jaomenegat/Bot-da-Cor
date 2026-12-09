@@ -1,6 +1,7 @@
 from ultimates import get_ultimate
 import asyncio
 import time
+import logging
 import missions
 from progression import level_of, fighter_stats, unlock, reward, grant_xp
 import discord
@@ -11,6 +12,30 @@ from bosses import NORMAL, roll
 from combat import Battle,Fighter,SKILLS
 from potion_ui import open_menu
 
+
+logger = logging.getLogger(__name__)
+
+def room_active(room):
+    """Release only an ended room or one whose timer has stopped unexpectedly."""
+    if room is None:
+        return False
+    if room.closed or (room.battle is not None and room.battle.done) or (room.task is not None and room.task.done()):
+        room.release()
+        return False
+    return True
+
+def training_active(training, uid):
+    uid = str(uid)
+    battle = training.get(uid)
+    if battle is None:
+        return False
+    timer = getattr(battle, '_expiry_task', None)
+    if battle.done or (timer is not None and timer.done()):
+        battle.finish('unavailable')
+        if training.get(uid) is battle:
+            training.pop(uid, None)
+        return False
+    return True
 
 def install(bot,db,ensure,panel,descriptions,training):
     rooms={}
@@ -33,29 +58,38 @@ def install(bot,db,ensure,panel,descriptions,training):
         def __init__(self,ctx,p,boss=None):
             self.boss=boss; self.image_key=None; self.reward_text=""; self.owner=ctx.author.id; self.channel=ctx.channel; self.players={self.owner:p}; self.battle=None; self.actions={}; self.targets={}; self.lock=asyncio.Lock(); self.task=None; self.message=None; self.closed=False; self.view=None; self.deadline=0; self.turn_deadline=0; self.selection_versions={}; self.dm_views=[]
         def release(self):
+            self.closed=True
+            if rooms.get(self.channel.id) is self: rooms.pop(self.channel.id,None)
+            for uid in self.players:
+                if members.get(uid) is self: members.pop(uid,None)
+            if self.task and self.task is not asyncio.current_task(): self.task.cancel()
             for view in self.dm_views: view.stop()
             self.dm_views.clear()
-            self.closed=True; rooms.pop(self.channel.id,None)
-            for uid in self.players: members.pop(uid,None)
-            if self.task and self.task is not asyncio.current_task(): self.task.cancel()
         def arm(self,seconds):
             if self.task and self.task is not asyncio.current_task(): self.task.cancel()
             self.deadline=int(discord.utils.utcnow().timestamp())+seconds
             self.turn_deadline=time.monotonic()+seconds
             turn=self.battle.turn if self.battle else None
             async def timer():
-                await asyncio.sleep(seconds)
-                async with self.lock:
-                    if self.closed: return
-                    if turn is None and self.battle is None: self.release(); await self.refresh()
-                    elif self.battle and self.battle.turn==turn: await self.advance()
+                try:
+                    await asyncio.sleep(seconds)
+                    async with self.lock:
+                        if self.closed: return
+                        if turn is None and self.battle is None: self.release(); await self.refresh()
+                        elif self.battle and self.battle.turn==turn: await self.advance()
+                except Exception:
+                    logger.exception('Falha no temporizador do grupo; liberando participantes')
+                    self.release()
             self.task=asyncio.create_task(timer())
         async def refresh(self):
-            if self.view: self.view.stop()
-            self.view=self.render()
             try:
+                if self.view: self.view.stop()
+                self.view=self.render()
                 await self.message.edit(view=self.view,allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException: self.release()
+            except Exception:
+                self.release()
+                logger.exception('Falha no painel do grupo; liberando participantes')
         async def advance(self):
             for view in self.dm_views: view.stop()
             self.dm_views.clear()
@@ -132,7 +166,7 @@ def install(bot,db,ensure,panel,descriptions,training):
             add('-# Guild Manager • RPG v1.2'+('' if self.boss else ' · Sem recompensas')); return v
         async def join(self,i):
             async with self.lock:
-                if self.closed or self.battle or len(self.players)>=10 or i.user.id in members or str(i.user.id) in training: return await i.response.send_message('Grupo indisponível ou você já está em combate.',ephemeral=True)
+                if self.closed or self.battle or len(self.players)>=10 or room_active(members.get(i.user.id)) or training_active(training,i.user.id): return await i.response.send_message('Grupo indisponível ou você já está em combate.',ephemeral=True)
                 p=fighter(i.user)
                 if not p: return await i.response.send_message('Crie seu perfil e equipe uma arma primária.',ephemeral=True)
                 self.players[i.user.id]=p; members[i.user.id]=self; await i.response.defer(); await self.refresh()
@@ -238,7 +272,7 @@ def install(bot,db,ensure,panel,descriptions,training):
     async def open_room(ctx,boss=None):
         if not await ensure(ctx): return
         if boss and level_of(db,ctx.author.id)<unlock(boss): return await ctx.send(f'🔒 {boss.name}: nível {unlock(boss)} necessário para abrir a expedição. Você pode entrar em grupos de outros jogadores.')
-        if ctx.channel.id in rooms or ctx.author.id in members or str(ctx.author.id) in training: return await ctx.send('Já existe um grupo neste canal ou você está em combate.')
+        if room_active(rooms.get(ctx.channel.id)) or room_active(members.get(ctx.author.id)) or training_active(training,ctx.author.id): return await ctx.send('Já existe um grupo neste canal ou você está em combate.')
         p=fighter(ctx.author)
         if not p: return await ctx.send('Equipe uma arma primária.')
         room=Room(ctx,p,boss); rooms[ctx.channel.id]=room; members[ctx.author.id]=room; room.arm(300)

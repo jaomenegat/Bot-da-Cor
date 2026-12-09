@@ -87,8 +87,8 @@ class CampBattle:
             self.result = result
 
     def resolve(self, action, target_id=None):
-        """Resolve exactly one turn. Invalid actions/targets never consume a turn."""
-        if self.done or action not in dict(self.available()):
+        """Resolve one turn; None is an internal timeout with no player action."""
+        if self.done or not self.player.hp or (action is not None and action not in dict(self.available())):
             raise ValueError('Habilidade indisponível.')
         target = next((e for e in self.alive if e.id == target_id), None)
         if self.needs_target(action) and target is None:
@@ -115,7 +115,9 @@ class CampBattle:
             for effect in ('poison', 'bleed'):
                 p.effects.pop(effect, None)
 
-        if action not in ('basic', 'defend'):
+        if action is None:
+            self.log.append('Tempo esgotado: você não agiu neste turno.')
+        elif action not in ('basic', 'defend'):
             p.specials += 1
         for k, _, cooldown in SKILLS[p.role]:
             if action == k:
