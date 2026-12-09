@@ -28,7 +28,7 @@ class Boss:
         base=(65,25,9,.9,.1,0) if self.rank<=4 else (40,35,20,4.5,.45,.05) if self.rank<=8 else (20,30,35,13,1.8,.2) if self.rank<14 else (10,20,40,24,5,1)
         return tuple(w*(1.5 if i>=3 and self.phantom else 1) for i,w in enumerate(base))
     @property
-    def drop_chance(self): return min(.85,.45+.025*(self.rank-1)+(.10 if self.phantom else 0))
+    def drop_chance(self): return 1.0
 
 BOSSES = {
     'lucky_seventeen': Boss('lucky_seventeen', 'Lucky Seventeen', 1, False),

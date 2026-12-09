@@ -34,6 +34,14 @@ PATTERNS = [
  (3, Move('Fúria da avareza',1.0,area=True,poison=True,fury=True)),
 ]
 def intention(boss,turn,phase):
+    if getattr(boss,'tier',None):
+        # Visible rotation: two single-target turns then a group mechanic.
+        index=(turn-1)%6
+        rotation=(Move('Ataque básico'),Move('Golpe de ruptura',1.45,armor=.75),Move('Chuva de lâminas',.85,area=True,bleed=True),Move('Brecha na guarda',.8,weak=True),Move('Investida blindada',1.45,armor=.75),Move('Maré venenosa',.85,area=True,poison=True))
+        special=rotation[index]
+        if boss.tier>=2 and index==4: special=replace(special,name='Reforços do comandante',adds=True,armor=1)
+        if boss.tier>=3 and index==1: special=replace(special,name='Golpe de execução',execute=True)
+        return special
     cadence,special=PATTERNS[boss.rank-1]
     cadence=max(2,cadence-int(phase>=2)-int(boss.phantom))
     if turn%cadence==0:

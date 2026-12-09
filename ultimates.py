@@ -20,6 +20,8 @@ DATA={
 'Vernal Umbrella':('Véu Primaveril','shieldstrike',4,6),
 'Strategic Sword':('Estratégia Divina','reset',4,6),
 'Soulshade Umbrella':('Retorno da Alma','revive',.35,.60),
+'Phalanxbane Blade':('Ruptura da Falange','expose',3.5,5.5),
+'Snowparting Blade':('Bastião da Neve','shieldstrike',3,4.5),
 }
 def get_ultimate(weapon,rarity):
     if rarity not in (4,5) or weapon not in DATA: return None

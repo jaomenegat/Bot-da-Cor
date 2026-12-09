@@ -2,6 +2,8 @@ import time
 CATALOG = {'nameless_sword': ('Nameless Sword', 'DPS', 5, 0), 'nameless_spear': ('Nameless Spear', 'DPS', 4, 1), 'stormbreaker_spear': ('Stormbreaker Spear', 'Tank', 2, 5), 'panacea_fan': ('Panacea Fan', 'Healer', 1, 2), 'thundercry_blade': ('Thundercry Blade (Mo Blade)', 'Tank', 1, 6)}
 STARTER_ITEMS = tuple(CATALOG)
 CATALOG.update({'heavenquaker_spear': ('Heavenquaker Spear', 'DPS', 5, 1), 'infernal_twinblades': ('Infernal Twinblades', 'DPS', 6, 0), 'inkwell_fan': ('Inkwell Fan', 'DPS', 4, 2), 'mortal_rope_dart': ('Mortal Rope Dart', 'DPS', 6, 0), 'vernal_umbrella': ('Vernal Umbrella', 'DPS', 4, 2), 'strategic_sword': ('Strategic Sword', 'DPS', 5, 1), 'soulshade_umbrella': ('Soulshade Umbrella', 'Healer', 2, 1)})
+# Additional tank weapons. Keep starter kit and existing IDs unchanged.
+CATALOG.update({'phalanxbane_blade': ('Phalanxbane Blade', 'Tank', 3, 4), 'snowparting_blade': ('Snowparting Blade', 'Tank', 0, 7)})
 RARITIES = [('⚪','Comum'),('🟢','Incomum'),('🔵','Raro'),('🟣','Épico'),('🟡','Lendário'),('🔴','Mítico')]
 RARITY_MULTIPLIERS = (1, 1.5, 2.5, 4.5, 7.5, 12)
 
