@@ -1,11 +1,15 @@
+from ultimates import get_ultimate
 import asyncio
+import time
 import missions
-from progression import level_of, boost, unlock, reward, grant_xp
+from progression import level_of, fighter_stats, unlock, reward, grant_xp
 import discord
 import gear
+import rpg_language as lang
 import random
 from bosses import NORMAL, roll
 from combat import Battle,Fighter,SKILLS
+from potion_ui import open_menu
 
 
 def install(bot,db,ensure,panel,descriptions,training):
@@ -19,21 +23,25 @@ def install(bot,db,ensure,panel,descriptions,training):
         data=[gear.info(db,uid,k) for k in slots.values()]; role=primary[1]
         a=sum(x[2] for x in data if x); d=sum(x[3] for x in data if x)
         name=discord.utils.escape_markdown(discord.utils.escape_mentions(member.display_name))[:45]+f' · {member.id}'
-        p=Fighter(name,role,{'Tank':30,'DPS':55,'Healer':25}[role]+a*3,{'Tank':30,'DPS':8,'Healer':10}[role]+d*2,{'Tank':450,'DPS':280,'Healer':300}[role],35+a*2)
-        p.rarity=primary[4]; return boost(p,level_of(db,uid))
+        hp,atk,df,cure=fighter_stats(role,a,d,level_of(db,uid))
+        p=Fighter(name,role,atk,df,hp,cure)
+        p.rarity=primary[4]; p.weapon=primary[0]; return p
     def short(p): return p.name.rsplit(' · ',1)[0]
     def bar(h,m,enemy=False):
         n=min(10,max(0,(h*10+m-1)//m)); return ('🟥' if enemy or h*4<=m else '🟨' if h*2<=m else '🟩')*n+'⬛'*(10-n)
     class Room:
         def __init__(self,ctx,p,boss=None):
-            self.boss=boss; self.image_key=None; self.reward_text=""; self.owner=ctx.author.id; self.channel=ctx.channel; self.players={self.owner:p}; self.battle=None; self.actions={}; self.targets={}; self.lock=asyncio.Lock(); self.task=None; self.message=None; self.closed=False; self.view=None; self.deadline=0
+            self.boss=boss; self.image_key=None; self.reward_text=""; self.owner=ctx.author.id; self.channel=ctx.channel; self.players={self.owner:p}; self.battle=None; self.actions={}; self.targets={}; self.lock=asyncio.Lock(); self.task=None; self.message=None; self.closed=False; self.view=None; self.deadline=0; self.turn_deadline=0; self.selection_versions={}; self.dm_views=[]
         def release(self):
+            for view in self.dm_views: view.stop()
+            self.dm_views.clear()
             self.closed=True; rooms.pop(self.channel.id,None)
             for uid in self.players: members.pop(uid,None)
             if self.task and self.task is not asyncio.current_task(): self.task.cancel()
         def arm(self,seconds):
             if self.task and self.task is not asyncio.current_task(): self.task.cancel()
             self.deadline=int(discord.utils.utcnow().timestamp())+seconds
+            self.turn_deadline=time.monotonic()+seconds
             turn=self.battle.turn if self.battle else None
             async def timer():
                 await asyncio.sleep(seconds)
@@ -49,7 +57,9 @@ def install(bot,db,ensure,panel,descriptions,training):
                 await self.message.edit(view=self.view,allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException: self.release()
         async def advance(self):
-            self.battle.resolve(self.actions,self.targets); self.actions={}; self.targets={}
+            for view in self.dm_views: view.stop()
+            self.dm_views.clear()
+            self.battle.resolve(self.actions,self.targets); self.actions={}; self.targets={}; self.selection_versions={}
             if self.battle.done:
                 if self.boss and not self.battle.hp:
                     try:
@@ -57,9 +67,12 @@ def install(bot,db,ensure,panel,descriptions,training):
                             for uid,p in self.players.items():
                                 db.execute('UPDATE rpg_profiles SET coins=coins+? WHERE user=?',(self.boss.coins,str(uid)))
                                 missions.record(db,uid,{'win1':1,'win3':1,'phantom':int(self.boss.phantom),'survive':int(not p.defeated),'skills':p.specials})
-                                xp=reward(self.boss); old,new=grant_xp(db,uid,xp)
+                                xp=self.battle.potions.xp(p,reward(self.boss)); old,new=grant_xp(db,uid,xp)
                                 suffix=f' · +{xp} XP'+(f' · Nível {old} → {new}' if new>old else '') if old<70 else ' · Nível máximo'
-                                rarity=random.choices(range(6),weights=self.boss.weights)[0]
+                                if random.random()>=self.boss.drop_chance:
+                                    self.reward_text+=f'\n{short(p)}: {self.boss.coins} moedas · sem equipamento'+suffix
+                                    continue
+                                rarity=random.choices(range(6),weights=self.battle.potions.weights(p,self.boss.weights))[0]
                                 item=random.choice(list(gear.CATALOG))
                                 if gear.grant(db,str(uid),item,rarity):
                                     self.reward_text+=f'\n{short(p)}: {self.boss.coins} moedas · {gear.CATALOG[item][0]} ({gear.RARITIES[rarity][1]})'+suffix
@@ -69,6 +82,7 @@ def install(bot,db,ensure,panel,descriptions,training):
                 self.release()
             else: self.arm(30)
             await self.refresh()
+            if not self.closed: await self.send_turn_dms()
         def render(self):
             b=self.battle; v,c=panel(('Combate contra boss' if b else 'Expedição') if self.boss else ('Combate cooperativo' if b else 'Grupo de treinamento')); v.timeout=None
             def add(s): c.add_item(discord.ui.TextDisplay(s))
@@ -84,19 +98,22 @@ def install(bot,db,ensure,panel,descriptions,training):
             else:
                 target=b.target(); add('**'+('Vitória!' if not b.hp else 'Combate encerrado')+'**' if self.closed else f'**Turno {b.turn}** · Encerra <t:{self.deadline}:R>')
                 add(f'### Vida do inimigo\n{bar(b.hp,b.maximum,True)}\n**{b.hp}/{b.maximum} HP**')
+                debuffs=b.potions.enemy_labels(b,b.turn)
+                if debuffs: add('-# '+' · '.join(debuffs))
                 if not self.closed:
                     move=b.intent()
                     if move and move.name!='Ataque básico':
                         target=b.target(move.bypass)
                         focus='Toda a equipe' if move.area else short(target) if target else '—'
-                        add(f'⚠️ **Fase {b.phase} · {move.name}**\n🎯 **Alvo previsto:** {focus}'+('\n-# Ignora provocação' if move.area or move.bypass else '\n-# Provocação pode alterar o alvo')+(' · Aplica veneno' if move.poison else ''))
+                        add(f'⚠️ **Fase {b.phase} · {move.name}**\n🎯 **Alvo previsto:** {focus}'+('\n-# Ignora provocação' if move.area or move.bypass else '\n-# Provocação pode alterar o alvo')+(' · '+move.hint if move.hint else ''))
                     else: add(f'🎯 **Alvo previsto:** {short(target) if target else "—"}\n-# '+('Provocação ativa' if target is not None and b.taunt is target and b.until>=b.turn else 'Nenhuma provocação ativa'))
             sep(); add('### Formação da equipe')
             for uid,p in self.players.items():
                 text=f'{icons[p.role]} **{short(p)}** · {p.role}'
                 if b:
-                    effects=[label for key,label in {'poison':'☠️ Veneno','fort':'🛡️ Fortaleza','focus':'🎯 Concentração','recovery':'⏳ Recuperação'}.items() if p.effects.get(key,0)>=b.turn]
+                    effects=[label for key,label in {'bleed':'Sangramento','poison':'☠️ Veneno','fort':'🛡️ Fortaleza','focus':'🎯 Concentração','recovery':'⏳ Recuperação'}.items() if p.effects.get(key,0)>=b.turn]
                     if p.shield: effects.append(f'Escudo: {p.shield}')
+                    effects.extend(b.potions.labels(p,b.turn))
                     text+=f'\n{bar(p.hp,p.maximum)} **{p.hp}/{p.maximum} HP**\n-# '+('💀 Derrotado' if not p.hp else ('✅ Pronto' if p.name in self.actions else '⏳ Aguardando')+(' · '+' · '.join(effects) if effects else ''))
                 add(text)
             if b and b.log:
@@ -110,8 +127,9 @@ def install(bot,db,ensure,panel,descriptions,training):
             if self.reward_text: sep(); add('### Recompensas'+self.reward_text)
             if not self.closed:
                 if not b: c.add_item(discord.ui.ActionRow(button('Entrar',self.join,discord.ButtonStyle.success),button('Sair',self.leave),button('Iniciar',self.start,discord.ButtonStyle.primary),button('Cancelar',self.cancel,discord.ButtonStyle.danger)))
-                else: c.add_item(discord.ui.ActionRow(button('Selecionar ação',self.choose,discord.ButtonStyle.primary),button('Encerrar',self.cancel,discord.ButtonStyle.danger)))
-            add('-# Guild Manager • RPG v1.0'+('' if self.boss else ' · Sem recompensas')); return v
+                else:
+                    c.add_item(discord.ui.ActionRow(button('Encerrar',self.cancel,discord.ButtonStyle.danger)))
+            add('-# Guild Manager • RPG v1.2'+('' if self.boss else ' · Sem recompensas')); return v
         async def join(self,i):
             async with self.lock:
                 if self.closed or self.battle or len(self.players)>=10 or i.user.id in members or str(i.user.id) in training: return await i.response.send_message('Grupo indisponível ou você já está em combate.',ephemeral=True)
@@ -128,42 +146,95 @@ def install(bot,db,ensure,panel,descriptions,training):
                 if self.boss: self.boss=roll(self.boss)
                 self.battle=Battle(list(self.players.values()),self.boss)
                 if not self.boss: self.battle.maximum=self.battle.hp=400*len(self.players)
-                self.arm(30); await i.response.defer(); await self.refresh()
+                self.arm(30); await i.response.defer(); await self.refresh(); await self.send_turn_dms()
         async def cancel(self,i):
             async with self.lock:
                 if self.closed or i.user.id!=self.owner: return await i.response.send_message('Somente o líder pode encerrar.',ephemeral=True)
                 self.release(); await i.response.defer(); await self.refresh()
-        async def choose(self,i):
+        async def send_turn_dms(self):
+            b=self.battle; turn=b.turn
+            async def send(uid,p):
+                if not p.hp or self.closed or self.battle is not b or b.turn!=turn or time.monotonic()>=self.turn_deadline: return
+                view=discord.ui.View(timeout=max(.1,self.turn_deadline-time.monotonic()))
+                options=b.available(p)
+                u=get_ultimate(p.weapon,p.rarity)
+                select=discord.ui.Select(placeholder='Selecionar habilidade',options=[discord.SelectOption(label=n,value=k,description=(u.description if k=='ultimate' and u else descriptions.get(k,''))[:100] or None) for k,n in options])
+                async def selected(i):
+                    if i.user.id!=uid:
+                        return await i.response.send_message('Seleção inválida.',ephemeral=True)
+                    values=(i.data or {}).get('values',[])
+                    await self.choose(i,turn,values[0] if len(values)==1 else None)
+                select.callback=selected; view.add_item(select); self.dm_views.append(view)
+                item_button=discord.ui.Button(label='Consumíveis',style=discord.ButtonStyle.secondary,disabled=not b.potions.ready(p,turn))
+                async def use_item(i):
+                    async def refresh_items():
+                        # Update this player's current DM options after an awakening, no new skill DM.
+                        select.options=[discord.SelectOption(label=n,value=k,description=(u.description if k=='ultimate' and u else descriptions.get(k,''))[:100] or None) for k,n in b.available(p)]
+                        item_button.disabled=not b.potions.ready(p,turn)
+                        try: await i.message.edit(view=view)
+                        except discord.HTTPException: pass
+                        await self.refresh()
+                    await open_menu(i,db=db,uid=uid,player=p,effects=b.potions,turn=turn,valid=lambda:not self.closed and self.battle is b and b.turn==turn and p.hp>0 and time.monotonic()<self.turn_deadline,lock=self.lock,target=lambda:b,refresh=refresh_items,drops=bool(self.boss),rewards=bool(self.boss),timeout=max(.1,self.turn_deadline-time.monotonic()))
+                item_button.callback=use_item; view.add_item(item_button)
+                try:
+                    user=bot.get_user(uid) or await bot.fetch_user(uid)
+                    if self.closed or self.battle is not b or b.turn!=turn or time.monotonic()>=self.turn_deadline:
+                        view.stop(); return
+                    await user.send(f'**Turno {turn} — {self.boss.name if self.boss else "Treinamento"}**\nEscolha sua habilidade. Prazo: 30 segundos.',view=view)
+                except discord.HTTPException:
+                    view.stop()
+            await asyncio.gather(*(send(uid,p) for uid,p in self.players.items()))
+        async def choose(self,i,turn,action):
+            await i.response.defer(thinking=True)
             async with self.lock:
-                p=self.players.get(i.user.id); b=self.battle
-                if self.closed or not b or not p or not p.hp: return await i.response.send_message('Você não pode agir neste turno.',ephemeral=True)
-                turn=b.turn; uid=i.user.id
-                def valid(j): return j.user.id==uid and not self.closed and b.turn==turn and p.hp>0
-                async def commit(j,a,target=None):
-                    if not valid(j) or a not in dict(b.available(p)): return await j.response.send_message('Ação expirada.',ephemeral=True)
-                    self.actions[p.name]=a
+                uid=i.user.id; p=self.players.get(uid); b=self.battle
+                def valid():
+                    return not self.closed and b is not None and self.battle is b and b.turn==turn and p is not None and p.hp>0 and time.monotonic()<self.turn_deadline
+                if not valid(): return await i.edit_original_response(content='Turno expirado ou você não pode agir.',view=None)
+                available=dict(b.available(p))
+                if action not in available:
+                    waiting=[f'{n}: {p.cooldown[k]-turn}t' for k,n,_ in SKILLS[p.role] if p.cooldown.get(k,0)>turn]
+                    return await i.edit_original_response(content='Habilidade indisponível para sua classe ou em recarga.\nDisponíveis: '+', '.join(available.values())+('\nRecargas: '+' · '.join(waiting) if waiting else ''),view=None)
+                version=self.selection_versions.get(uid,0)+1; self.selection_versions[uid]=version
+                async def commit(j,target=None):
+                    if not valid() or self.selection_versions.get(uid)!=version or action not in dict(b.available(p)):
+                        return await j.edit_original_response(content='Seleção expirada ou substituída.',view=None)
+                    self.actions[p.name]=action
                     if target: self.targets[p.name]=target.name
                     else: self.targets.pop(p.name,None)
-                    await j.response.edit_message(content='Ação confirmada. Você pode alterá-la até o fim do turno.',view=None)
-                    if all(q.name in self.actions for q in b.team if q.hp): await self.advance()
-                    else: await self.refresh()
-                view=discord.ui.View(timeout=30)
-                select=discord.ui.Select(placeholder='Selecionar habilidade',options=[discord.SelectOption(label=n,value=k,description=descriptions.get(k,'Habilidade mítica: uma vez por batalha.')[:100]) for k,n in b.available(p)])
-                async def selected(j):
-                    async with self.lock:
-                        if not valid(j): return await j.response.send_message('Turno expirado.',ephemeral=True)
-                        a=select.values[0]
-                        if a=='heal' or (a=='mythic' and p.role=='Healer'):
-                            candidates=[q for q in b.team if q.hp]
-                            if a=='mythic': candidates=[q for q in b.team if not q.hp] or candidates
-                            tv=discord.ui.View(timeout=30); ts=discord.ui.Select(placeholder='Escolher aliado',options=[discord.SelectOption(label=short(q),value=str(b.team.index(q)),description=f'{q.role} · {q.hp}/{q.maximum} HP') for q in candidates])
-                            async def picked(k):
-                                async with self.lock: await commit(k,a,b.team[int(ts.values[0])])
-                            ts.callback=picked; tv.add_item(ts); view.stop(); return await j.response.edit_message(content='Escolha o alvo:',view=tv)
-                        await commit(j,a)
-                select.callback=selected; view.add_item(select)
-                waiting=[f'{n}: {p.cooldown[k]-turn}t' for k,n,_ in SKILLS[p.role] if p.cooldown.get(k,0)>turn]
-                await i.response.send_message('**Seu turno**'+('\nRecargas: '+' · '.join(waiting) if waiting else ''),view=view,ephemeral=True)
+                    try:
+                        await j.edit_original_response(content='Ação confirmada: '+available[action]+'. Você pode alterá-la até o fim do turno.',view=None)
+                    finally:
+                        if all(q.name in self.actions for q in b.team if q.hp): await self.advance()
+                        else: await self.refresh()
+                u=get_ultimate(p.weapon,p.rarity) if action=='ultimate' else None
+                if action=='heal' or (u and u.kind=='revive'):
+                    candidates=[q for q in b.team if q.hp]
+                    if u: candidates=[q for q in b.team if not q.hp] or candidates
+                    tv=discord.ui.View(timeout=max(0.1,self.turn_deadline-time.monotonic()))
+                    ts=discord.ui.Select(placeholder='Escolher aliado',options=[discord.SelectOption(label=short(q),value=str(b.team.index(q)),description=f'{q.role} · {q.hp}/{q.maximum} HP') for q in candidates])
+                    async def picked(j):
+                        await j.response.defer(thinking=True)
+                        async with self.lock:
+                            values=(j.data or {}).get('values',[])
+                            target=next((q for q in candidates if values==[str(b.team.index(q))]),None)
+                            if j.user.id!=uid or target is None or not valid() or self.selection_versions.get(uid)!=version:
+                                return await j.edit_original_response(content='Seleção expirada.',view=None)
+                            tv.stop()
+                            await commit(j,target)
+                    ts.callback=picked; tv.add_item(ts)
+                    return await i.edit_original_response(content=(u.name+': '+u.description+'\n' if u else '')+'Escolha o alvo:',view=tv)
+                if u:
+                    confirm=discord.ui.View(timeout=max(.1,self.turn_deadline-time.monotonic()))
+                    btn=discord.ui.Button(label='Confirmar Ultimate',style=discord.ButtonStyle.primary)
+                    async def confirmed(j):
+                        await j.response.defer(thinking=True)
+                        async with self.lock:
+                            if j.user.id!=uid: return await j.edit_original_response(content='Seleção inválida.',view=None)
+                            confirm.stop(); await commit(j)
+                    btn.callback=confirmed; confirm.add_item(btn)
+                    return await i.edit_original_response(content=u.name+': '+u.description+' · Uma vez por batalha.',view=confirm)
+                await commit(i)
     async def open_room(ctx,boss=None):
         if not await ensure(ctx): return
         if boss and level_of(db,ctx.author.id)<unlock(boss): return await ctx.send(f'🔒 {boss.name}: nível {unlock(boss)} necessário para abrir a expedição. Você pode entrar em grupos de outros jogadores.')
@@ -180,11 +251,13 @@ def install(bot,db,ensure,panel,descriptions,training):
     async def boss(ctx,numero:int=0):
         if not await ensure(ctx): return
         if not 1<=numero<=len(NORMAL):
-            level=level_of(db,ctx.author.id)
-            v,c=panel('Expedições · Bosses')
-            c.add_item(discord.ui.TextDisplay(f'**Seu nível: {level}** · {sum(level>=unlock(b) for b in NORMAL)}/{len(NORMAL)} desbloqueados\nEscolha com `#boss número`'))
-            c.add_item(discord.ui.TextDisplay('\n'.join(f'{"🔓" if level>=unlock(b) else "🔒"} {i}. **{b.name}** · {b.difficulty} · Nv. {unlock(b)}' for i,b in enumerate(NORMAL,1))))
-            c.add_item(discord.ui.TextDisplay('-# Qualquer nível pode entrar em expedições abertas.'))
+            level=level_of(db,ctx.author.id); language=lang.language(db,ctx.author.id); en=language=='en'
+            v,c=panel('Expeditions · Bosses' if en else 'Expedições · Bosses')
+            unlocked=sum(level>=unlock(b) for b in NORMAL)
+            c.add_item(discord.ui.TextDisplay(f'**Your level: {level}** · {unlocked}/{len(NORMAL)} unlocked\nChoose with `#boss number`' if en else f'**Seu nível: {level}** · {unlocked}/{len(NORMAL)} desbloqueados\nEscolha com `#boss número`'))
+            c.add_item(discord.ui.TextDisplay('\n'.join(f'{"🔓" if level>=unlock(b) else "🔒"} {i}. **{lang.boss_name(b,language)}** · {lang.difficulty(b,language)} · {"Lv." if en else "Nv."} {unlock(b)}' for i,b in enumerate(NORMAL,1))))
+            c.add_item(discord.ui.TextDisplay('-# Any level can join open expeditions.' if en else '-# Qualquer nível pode entrar em expedições abertas.'))
+            c.add_item(discord.ui.TextDisplay('-# Guild Manager • RPG v1.2'))
             await ctx.send(view=v); return
         await open_room(ctx,NORMAL[numero-1])
     return members

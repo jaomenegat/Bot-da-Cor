@@ -1,5 +1,5 @@
-"""Turn-based adaptations, not a reproduction of official boss moves."""
-from dataclasses import dataclass
+"""Original RPG mechanics inspired by WWM; not official move names."""
+from dataclasses import dataclass, replace
 @dataclass(frozen=True)
 class Move:
     name: str
@@ -7,25 +7,38 @@ class Move:
     area: bool = False
     poison: bool = False
     bypass: bool = False
+    bleed: bool = False
+    execute: bool = False
+    armor: float = 1.0
+    weak: bool = False
+    adds: bool = False
+    fury: bool = False
+    @property
+    def hint(self):
+        return ' · '.join(s for yes,s in [(self.poison,'Veneno: purificação'),(self.bleed,'Sangramento: purificação'),(self.execute,'Dano maior contra alvos abaixo de 35% HP'),(self.armor<1,'Armadura: dano recebido reduzido'),(self.weak,'Brecha: dano recebido aumentado'),(self.adds,'Reforços: cause dano para interromper'),(self.fury,'Fúria crescente')] if yes)
 
-# Each boss has its own special attack and cadence.
 PATTERNS = [
-    (4, Move('Golpe pesado',1.5)),
-    (4, Move('Investida',1.7)),
-    (3, Move('Ferida tóxica',1.2,poison=True)),
-    (4, Move('Onda de impacto',.8,area=True)),
-    (3, Move('Corte devastador',2)),
-    (3, Move('Onda venenosa',.7,area=True,poison=True)),
-    (3, Move('Ataque implacável',1.5,bypass=True)),
-    (3, Move('Tempestade de golpes',1.1,area=True)),
-    (3, Move('Golpe corrosivo',1.8,poison=True)),
-    (3, Move('Investida esmagadora',2.2)),
-    (3, Move('Ataque conjunto',1.25,area=True)),
-    (3, Move('Rugido devastador',1.4,area=True)),
-    (3, Move('Execução sombria',2.2,bypass=True)),
-    (3, Move('Fúria da avareza',1.5,area=True,poison=True)),
+ (4, Move('Golpe pesado',1.6)),
+ (4, Move('Investida blindada',1.6,armor=.65)),
+ (3, Move('Ferida profunda',1.1,bleed=True)),
+ (4, Move('Onda do vazio',.85,area=True)),
+ (3, Move('Corte do meridiano',1.8,weak=True)),
+ (3, Move('Maré tóxica',.65,area=True,poison=True)),
+ (3, Move('Caçada implacável',1.4,bypass=True)),
+ (3, Move('Tempestade de lâminas',.85,area=True,bleed=True)),
+ (3, Move('Couraça corrosiva',1.3,poison=True,armor=.55)),
+ (3, Move('Investida do comandante',1.6,adds=True)),
+ (3, Move('Formação dos cinco',.95,area=True,adds=True)),
+ (3, Move('Rugido da muralha',1.1,area=True,fury=True)),
+ (3, Move('Execução sombria',1.45,bypass=True,execute=True)),
+ (3, Move('Fúria da avareza',1.0,area=True,poison=True,fury=True)),
 ]
 def intention(boss,turn,phase):
     cadence,special=PATTERNS[boss.rank-1]
-    cadence=max(2,cadence-int(phase==2)-int(boss.phantom))
-    return special if turn%cadence==0 else Move('Ataque básico')
+    cadence=max(2,cadence-int(phase>=2)-int(boss.phantom))
+    if turn%cadence==0:
+        if boss.phantom: special=replace(special,name='Eco: '+special.name,multiplier=special.multiplier*1.10)
+        return special
+    if phase>=2 and boss.rank>=5 and turn%cadence==1:
+        return Move('Brecha após ataque',.8,weak=True)
+    return Move('Ataque básico')

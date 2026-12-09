@@ -3,6 +3,8 @@ CATALOG = {'nameless_sword': ('Nameless Sword', 'DPS', 5, 0), 'nameless_spear': 
 STARTER_ITEMS = tuple(CATALOG)
 CATALOG.update({'heavenquaker_spear': ('Heavenquaker Spear', 'DPS', 5, 1), 'infernal_twinblades': ('Infernal Twinblades', 'DPS', 6, 0), 'inkwell_fan': ('Inkwell Fan', 'DPS', 4, 2), 'mortal_rope_dart': ('Mortal Rope Dart', 'DPS', 6, 0), 'vernal_umbrella': ('Vernal Umbrella', 'DPS', 4, 2), 'strategic_sword': ('Strategic Sword', 'DPS', 5, 1), 'soulshade_umbrella': ('Soulshade Umbrella', 'Healer', 2, 1)})
 RARITIES = [('⚪','Comum'),('🟢','Incomum'),('🔵','Raro'),('🟣','Épico'),('🟡','Lendário'),('🔴','Mítico')]
+RARITY_MULTIPLIERS = (1, 1.5, 2.5, 4.5, 7.5, 12)
+
 def setup(db):
     db.executescript('''CREATE TABLE IF NOT EXISTS rpg_gear_instances(id INTEGER PRIMARY KEY AUTOINCREMENT,user TEXT NOT NULL,item TEXT NOT NULL,rarity INTEGER NOT NULL CHECK(rarity BETWEEN 0 AND 5));
     CREATE INDEX IF NOT EXISTS rpg_gear_owner ON rpg_gear_instances(user);
@@ -25,7 +27,7 @@ def loadout(db,uid):
 def info(db,uid,i):
     r=db.execute('SELECT item,rarity FROM rpg_gear_instances WHERE user=? AND id=?',(uid,i)).fetchone()
     if not r: return None
-    n,role,a,d=CATALOG[r[0]]; rarity=r[1]; return n,role,(a*(2+rarity)+1)//2,(d*(2+rarity)+1)//2,rarity
+    n,role,a,d=CATALOG[r[0]]; rarity=r[1]; return n,role,int(a*RARITY_MULTIPLIERS[rarity]+.5),int(d*RARITY_MULTIPLIERS[rarity]+.5),rarity
 def locked(db,i):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='rpg_market'").fetchone(): return False
     return bool(db.execute("SELECT 1 FROM rpg_market WHERE instance=? AND state='active' AND expires>?",(i,int(time.time()))).fetchone())

@@ -44,6 +44,7 @@ def install_events(bot,db,guild_id):
         if 'removed' not in {r[1] for r in db.execute('PRAGMA table_info(ge_occurrences)')}:
             db.execute('ALTER TABLE ge_occurrences ADD COLUMN removed INTEGER NOT NULL DEFAULT 0')
     with db: db.execute('CREATE TABLE IF NOT EXISTS ge_previews(message TEXT PRIMARY KEY,channel TEXT,expires TEXT)')
+    with db: db.execute("CREATE TABLE IF NOT EXISTS ge_reserves(occ INTEGER,user TEXT,PRIMARY KEY(occ,user))")
     lock=asyncio.Lock()
     def get(k,default=''): 
         r=db.execute('SELECT v FROM ge_config WHERE k=?',(k,)).fetchone(); return r[0] if r else default
@@ -87,8 +88,14 @@ def install_events(bot,db,guild_id):
                 bar=' '.join(['🟩']*filled+['⬛']*(segments-filled))
                 roster='\n'.join(f'• <@{u}>' for u in ids) or '*Aguardando participantes...*'
                 c.add_item(discord.ui.TextDisplay(f"## Participantes — {n}/{cap}\n{bar}\n-# {status}\n{roster}"))
+                if not t['official']:
+                    reserves=[r[0] for r in db.execute('SELECT user FROM ge_reserves WHERE occ=? ORDER BY rowid',(o['id'],))]
+                    if reserves: c.add_item(discord.ui.TextDisplay(f'-# Reservas — {len(reserves)}\n'+'\n'.join(f'• <@{u}>' for u in reserves)))
                 row=discord.ui.ActionRow()
-                for join,label,style in [(True,'Participar',discord.ButtonStyle.success),(False,'Sair do evento',discord.ButtonStyle.secondary)]:
+                buttons=[(1,'Participar',discord.ButtonStyle.success)]
+                if not t['official']: buttons.append((2,'Reserva',discord.ButtonStyle.primary))
+                buttons.append((0,'Sair do evento',discord.ButtonStyle.secondary))
+                for join,label,style in buttons:
                     b=discord.ui.Button(label=label,style=style,custom_id=f'ge:{o["id"]}:{int(join)}',disabled=closed or preview)
                     async def cb(i,join=join,oid=o['id']):
                         await i.response.defer(ephemeral=True,thinking=True)
@@ -96,11 +103,18 @@ def install_events(bot,db,guild_id):
                             current=occurrence(oid); tt=template(current['template']) if current else None
                             if not tt or tt['paused']==2 or i.guild_id!=guild_id or current['status']!='published' or str(i.message.id)!=current['message'] or signup_deadline(current['at'])<=now(): return await i.followup.send('Inscrições encerradas.',ephemeral=True)
                             uid=str(i.user.id); exists=db.execute('SELECT 1 FROM ge_signups WHERE occ=? AND user=?',(oid,uid)).fetchone()
-                            if join and not exists and db.execute('SELECT COUNT(*) FROM ge_signups WHERE occ=?',(oid,)).fetchone()[0]>=tt['capacity']: return await i.followup.send('Evento lotado.',ephemeral=True)
+                            if join==1 and not exists and db.execute('SELECT COUNT(*) FROM ge_signups WHERE occ=?',(oid,)).fetchone()[0]>=tt['capacity']: return await i.followup.send('Evento lotado.',ephemeral=True)
                             with db:
-                                if join: db.execute('INSERT OR IGNORE INTO ge_signups VALUES(?,?)',(oid,uid))
-                                else: db.execute('DELETE FROM ge_signups WHERE occ=? AND user=?',(oid,uid))
-                            await i.followup.send('Presença confirmada!' if join else 'Inscrição cancelada.',ephemeral=True)
+                                if join==1:
+                                    db.execute('INSERT OR IGNORE INTO ge_signups VALUES(?,?)',(oid,uid))
+                                    db.execute('DELETE FROM ge_reserves WHERE occ=? AND user=?',(oid,uid))
+                                elif join==2 and not tt['official']:
+                                    db.execute('DELETE FROM ge_signups WHERE occ=? AND user=?',(oid,uid))
+                                    db.execute('INSERT OR IGNORE INTO ge_reserves VALUES(?,?)',(oid,uid))
+                                elif join==0:
+                                    db.execute('DELETE FROM ge_signups WHERE occ=? AND user=?',(oid,uid))
+                                    db.execute('DELETE FROM ge_reserves WHERE occ=? AND user=?',(oid,uid))
+                            await i.followup.send({1:'Presença confirmada!',2:'Reserva confirmada!',0:'Inscrição cancelada.'}[join],ephemeral=True)
                             await i.message.edit(view=Panel(tt,current),allowed_mentions=discord.AllowedMentions.none())
                     b.callback=cb; row.add_item(b)
                 c.add_item(row)
@@ -108,8 +122,12 @@ def install_events(bot,db,guild_id):
             c.add_item(discord.ui.TextDisplay("-# Guild Manager • "+("Agenda da Guilda" if t['official'] else "Eventos da comunidade"))); self.add_item(c)
     async def refresh(o):
         if o['message'] and not o['removed']:
-            ch=bot.get_channel(int(o['channel'])) or await bot.fetch_channel(int(o['channel']))
-            await ch.get_partial_message(int(o['message'])).edit(view=Panel(template(o['template']),o),allowed_mentions=discord.AllowedMentions.none())
+            try:
+                ch=bot.get_channel(int(o['channel'])) or await bot.fetch_channel(int(o['channel']))
+                await ch.get_partial_message(int(o['message'])).edit(view=Panel(template(o['template']),o),allowed_mentions=discord.AllowedMentions.none())
+            except discord.NotFound:
+                # The announcement no longer exists; preserve the occurrence and signups.
+                with db: db.execute('UPDATE ge_occurrences SET removed=1 WHERE id=?',(o['id'],))
     @tasks.loop(seconds=30)
     async def scheduler():
         await bot.wait_until_ready()
@@ -258,7 +276,7 @@ def install_events(bot,db,guild_id):
             b.callback=cb; row.add_item(b); c.add_item(row)
             c.add_item(discord.ui.TextDisplay('-# Gerente da Guilda • Eventos da Comunidade')); self.add_item(c)
     @bot.group(name='evento' ,invoke_without_command=True)
-    async def event_group(ctx): await ctx.send('**Eventos da guilda**\n`#evento criar` (comunidade) · `#evento criar oficial` · `#evento listar` · `#evento cancelar ID`\nAdministração: `#evento permissoes` · `#evento canal #canal` · `#evento canalcomunidade #canal [banner]` · `#evento pausar ID` · `#evento retomar ID` · `#evento editar ID` · `#evento excluir ID` · `#evento teste ID`')
+    async def event_group(ctx): await ctx.send('**Eventos da guilda**\n`#evento criar` (comunidade) · `#evento criar oficial` · `#evento listar` · `#evento cancelar ID`\nAdministração: `#evento permissoes` · `#evento canal #canal` · `#evento canalcomunidade #canal [banner]` · `#evento canalcomunidade remover` · `#evento pausar ID` · `#evento retomar ID` · `#evento editar ID` · `#evento excluir ID` · `#evento teste ID`')
     @event_group.command(name='criar')
     async def create(ctx,tipo='comunidade'):
         off=tipo.lower()=='oficial'
@@ -271,8 +289,27 @@ def install_events(bot,db,guild_id):
         if get('community_panel'): return await ctx.send('Use #evento canalcomunidade #canal [banner] para mover ou atualizar o painel.')
         put('channel',canal.id); await ctx.send('Canal da comunidade configurado.')
     @event_group.command(name='canalcomunidade')
-    async def community_channel(ctx,canal:discord.TextChannel,*,banner:str=''):
-        if not admin(ctx.author) or ctx.guild.id!=guild_id or canal.guild.id!=guild_id: return await ctx.send('Sem permissão.')
+    async def community_channel(ctx,canal:str,*,banner:str=''):
+        if not admin(ctx.author) or not ctx.guild or ctx.guild.id!=guild_id: return await ctx.send('Sem permissão.')
+        if canal.lower()=='remover':
+            async with lock:
+                old_id=get('community_panel'); old_channel=get('community_panel_channel')
+                if not old_id: return await ctx.send('Nenhum painel configurado.')
+                try:
+                    ch=bot.get_channel(int(old_channel)) or await bot.fetch_channel(int(old_channel))
+                    await ch.get_partial_message(int(old_id)).delete()
+                except discord.NotFound: pass
+                except discord.HTTPException: return await ctx.send('Não foi possível remover o painel. Confira as permissões.')
+                previous=get('community_previous_channel') or old_channel
+                with db:
+                    db.execute("DELETE FROM ge_config WHERE k IN ('community_panel','community_panel_channel','community_banner','community_previous_channel')")
+                    db.execute('INSERT OR REPLACE INTO ge_config VALUES(?,?)',('channel',previous))
+                    db.execute('UPDATE ge_templates SET channel=? WHERE official=0 AND next_at IS NOT NULL AND paused<>2',(previous,))
+                    db.execute("UPDATE ge_occurrences SET channel=? WHERE status='pending' AND message IS NULL AND template IN (SELECT id FROM ge_templates WHERE official=0)",(previous,))
+            return await ctx.send('Painel removido. Eventos e inscrições preservados.')
+        try: canal=await commands.TextChannelConverter().convert(ctx,canal)
+        except commands.BadArgument: return await ctx.send('Informe um canal válido ou remover.')
+        if canal.guild.id!=guild_id: return await ctx.send('Sem permissão.')
         banner=banner.strip().strip('<>')
         if banner and (len(banner)>500 or not re.fullmatch(r'https://\S+',banner)): return await ctx.send('Informe uma URL HTTPS de imagem válida.')
         async with lock:
@@ -295,6 +332,7 @@ def install_events(bot,db,guild_id):
                         except discord.HTTPException: logging.exception('Falha ao desfazer novo painel')
                         return await ctx.send('Não foi possível remover o painel antigo. Confira as permissões.')
                 with db:
+                    if not old_id: db.execute('INSERT OR REPLACE INTO ge_config VALUES(?,?)',('community_previous_channel',get('channel')))
                     db.executemany('INSERT OR REPLACE INTO ge_config VALUES(?,?)', [('channel',str(canal.id)),('community_panel',str(m.id)),('community_panel_channel',str(canal.id)),('community_banner',banner)])
                     db.execute('UPDATE ge_templates SET channel=? WHERE official=0 AND next_at IS NOT NULL AND paused<>2',(str(canal.id),))
                     db.execute("UPDATE ge_occurrences SET channel=? WHERE status='pending' AND message IS NULL AND template IN (SELECT id FROM ge_templates WHERE official=0)",(str(canal.id),))
@@ -473,7 +511,11 @@ def install_events(bot,db,guild_id):
     async def start():
         for o in db.execute("SELECT * FROM ge_occurrences WHERE status='published' AND at>?",((now()-SIGNUP_GRACE).isoformat(),)).fetchall():
             t=template(o['template'])
-            if t['capacity'] and o['message']: bot.add_view(Panel(t,o),message_id=int(o['message']))
+            if t['capacity'] and o['message']:
+                bot.add_view(Panel(t,o),message_id=int(o['message']))
+                if not t['official']:
+                    try: await refresh(o)
+                    except discord.HTTPException: logging.exception('Atualização do painel de reservas')
         if get('community_panel'): bot.add_view(CommunityPanel(get('community_banner')),message_id=int(get('community_panel')))
         scheduler.start()
     return start
