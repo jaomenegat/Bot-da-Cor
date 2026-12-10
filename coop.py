@@ -12,6 +12,7 @@ from combat import Battle,Fighter,SKILLS
 from potion_ui import open_menu
 import exploration as exp
 import pets
+import portraits
 from exploration_combat import ExplorationBattle
 
 
@@ -117,6 +118,8 @@ def install(bot,db,ensure,panel,descriptions,training):
                                     labels=[f'{gear.CATALOG[item][0]} ({gear.RARITIES[rarity][1]})'+(' [pendente]' if not delivered else '') for item,rarity,delivered in loot]
                                 companion=pets.roll_drop(db,uid,is_exp)
                                 if companion: labels.append(f'Pet: {companion.name}')
+                                portrait=portraits.roll_drop(db,uid,self.boss) if not is_exp else None
+                                if portrait: labels.append(f'Retrato: {portrait}')
                                 self.reward_text+=f'\n**{short(p)}:** {self.boss.coins} moedas'+suffix+'\n'+', '.join(labels)
                     except Exception:
                         self.reward_text='\nFalha ao entregar recompensas; transação revertida.'
@@ -205,7 +208,7 @@ def install(bot,db,ensure,panel,descriptions,training):
                 if not b: c.add_item(discord.ui.ActionRow(button('Entrar',self.join,discord.ButtonStyle.success),button('Sair',self.leave),button('Iniciar',self.start,discord.ButtonStyle.primary),button('Cancelar',self.cancel,discord.ButtonStyle.danger)))
                 else:
                     c.add_item(discord.ui.ActionRow(button('Selecionar habilidade',self.open_turn,discord.ButtonStyle.primary),button('Encerrar',self.cancel,discord.ButtonStyle.danger)))
-            add('-# Guild Manager • RPG v1.4'+('' if self.boss else ' · Sem recompensas')); return v
+            add('-# Guild Manager • RPG v1.4.1'+('' if self.boss else ' · Sem recompensas')); return v
         async def join(self,i):
             async with self.lock:
                 if self.closed or self.battle or len(self.players)>=10 or room_active(members.get(i.user.id)) or training_active(training,i.user.id): return await i.response.send_message('Grupo indisponível ou você já está em combate.',ephemeral=True)
@@ -390,7 +393,7 @@ def install(bot,db,ensure,panel,descriptions,training):
             c.add_item(discord.ui.TextDisplay(f'**Your level: {level}** · {unlocked}/{len(NORMAL)} unlocked\nChoose with `#boss number`' if en else f'**Seu nível: {level}** · {unlocked}/{len(NORMAL)} desbloqueados\nEscolha com `#boss número`'))
             c.add_item(discord.ui.TextDisplay('\n'.join(f'{"🔓" if level>=unlock(b) else "🔒"} {i}. **{lang.boss_name(b,language)}** · {lang.difficulty(b,language)} · {"Lv." if en else "Nv."} {unlock(b)}' for i,b in enumerate(NORMAL,1))))
             c.add_item(discord.ui.TextDisplay('-# Any level can join open expeditions.' if en else '-# Qualquer nível pode entrar em expedições abertas.'))
-            c.add_item(discord.ui.TextDisplay('-# Guild Manager • RPG v1.4'))
+            c.add_item(discord.ui.TextDisplay('-# Guild Manager • RPG v1.4.1'))
             await ctx.send(view=v); return
         await open_room(ctx,NORMAL[numero-1])
     @bot.command(name='exploracao',aliases=['exploração'])
@@ -402,7 +405,7 @@ def install(bot,db,ensure,panel,descriptions,training):
         c.add_item(discord.ui.TextDisplay(f'Recarga: <t:{ready}:R>' if ready>int(time.time()) else 'Exploração disponível'))
         c.add_item(discord.ui.TextDisplay('\n'.join(f'**{t.tier}. {t.name}** · Nv. {t.level} para criar\n3 ondas · 5 armas · {t.coins} moedas · {t.xp} XP por vitória e jogador' for t in exp.TIERS)))
         c.add_item(discord.ui.TextDisplay('Use `#exploracao 1`, `2` ou `3`. Solo ou grupos de até 10. Qualquer nível pode entrar; todos precisam estar fora da recarga. Recarga de 12h ao iniciar, mesmo em derrota. Cada onda sorteia 4–5 inimigos ou um boss até o nível da região. Prepare seus consumíveis.'))
-        c.add_item(discord.ui.TextDisplay('-# Guild Manager • RPG v1.4'))
+        c.add_item(discord.ui.TextDisplay('-# Guild Manager • RPG v1.4.1'))
         await ctx.send(view=v)
     @bot.command(name='resgatarloot')
     async def resgatarloot(ctx):

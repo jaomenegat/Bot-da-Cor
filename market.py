@@ -18,7 +18,8 @@ def list_item(db,u,i,p):
     with db:
         expire(db)
         if not 1<=p<=100000000 or not gear.info(db,u,i) or i in gear.loadout(db,u).values() or locked(db,i): return 'Item ou preço inválido.'
-        if db.execute("SELECT count(*) FROM rpg_market WHERE seller=? AND state='active'",(u,)).fetchone()[0]>=5: return 'Limite de cinco anúncios.'
+        from pet_market import active_count
+        if active_count(db,u)>=5: return 'Limite de cinco anúncios.'
         db.execute('INSERT INTO rpg_market(instance,seller,price,expires) VALUES(?,?,?,?)',(i,u,p,int(time.time())+604800))
     return 'Anúncio criado.'
 

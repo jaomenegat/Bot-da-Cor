@@ -1,7 +1,7 @@
 import os
 import discord
 from discord.ext import tasks, commands
-import gear, market, auction, notifications
+import gear, market, auction, notifications, pets, pet_market
 
 BASE=os.getenv('RPG_ASSET_BASE','https://raw.githubusercontent.com/jaomenegat/Bot-da-Cor/main/assets').rstrip('/')
 # Enable only after uploading verified game images.
@@ -19,12 +19,13 @@ def describe(item,r):
     return f'{e} **{n}** · {label}\n-# {role} · ATQ +{(a*(2+r)+1)//2} · DEF +{(d*(2+r)+1)//2}'
 
 def install(bot,db,ensure,panel,footer):
-    market.setup(db); auction.setup(db)
+    market.setup(db); auction.setup(db); pets.setup(db); pet_market.setup(db)
     db.execute('CREATE TABLE IF NOT EXISTS rpg_auction_panel(channel INTEGER PRIMARY KEY,message INTEGER)'); db.commit()
     @tasks.loop(seconds=30)
     async def clock():
         auction.tick(db)
-        with db: market.expire(db)
+        with db:
+            market.expire(db); pet_market.expire(db)
         await notifications.deliver(bot,db)
         await sync_panel()
     @bot.listen('on_ready')
@@ -83,10 +84,11 @@ def install(bot,db,ensure,panel,footer):
         async def filt(i):
             if await auth(i,u): await i.response.edit_message(view=browse(u,0,int(sel.values[0]),own,role,kind,order))
         sel.callback=filt; c.add_item(discord.ui.ActionRow(sel))
-        for label,values,current,index in [('Função',[('Todas','all'),('DPS','DPS'),('Tank','Tank'),('Healer','Healer')],role,0),('Tipo',[('Todos','all'),('Espada','sword'),('Lança','spear'),('Leque','fan'),('Mo Blade','blade'),('Lâminas duplas','twinblades'),('Dardo de corda','dart'),('Guarda-chuva','umbrella')],kind,1),('Preço',[('Recentes','new'),('Menor preço','low'),('Maior preço','high')],order,2)]:
+        for label,values,current,index in [('Função',[('Todas','all'),('DPS','DPS'),('Tank','Tank'),('Healer','Healer')],role,0),('Tipo',[('Todos','all'),('Pets','pets'),('Espada','sword'),('Lança','spear'),('Leque','fan'),('Mo Blade','blade'),('Lâminas duplas','twinblades'),('Dardo de corda','dart'),('Guarda-chuva','umbrella')],kind,1),('Preço',[('Recentes','new'),('Menor preço','low'),('Maior preço','high')],order,2)]:
             selector=discord.ui.Select(placeholder=label,options=[discord.SelectOption(label=l,value=x,default=x==current) for l,x in values])
             async def filter_extra(i,selector=selector,index=index):
                 if await auth(i,u):
+                    if index==1 and selector.values[0]=='pets': return await i.response.edit_message(view=browse_pets(u,own=own))
                     args=[role,kind,order]; args[index]=selector.values[0]
                     await i.response.edit_message(view=browse(u,0,rarity,own,*args))
             selector.callback=filter_extra; c.add_item(discord.ui.ActionRow(selector))
@@ -97,6 +99,60 @@ def install(bot,db,ensure,panel,footer):
         for label,callback in [('Todos anúncios' if own else 'Meus anúncios',mine),('Anunciar item',sell)]:
             b=discord.ui.Button(label=label); b.callback=callback; row.add_item(b)
         c.add_item(row); footer(c); return v
+    def browse_pets(u,page=0,own=False,rarity=-1):
+        with db: pet_market.expire(db)
+        rows=db.execute("SELECT * FROM rpg_pet_market WHERE state='active' AND (?=0 OR seller=?) ORDER BY id DESC",(int(own),u)).fetchall()
+        rows=[r for r in rows if r['pet'] in pets.CATALOG and (rarity==-1 or pets.CATALOG[r['pet']].tier==rarity)]
+        pages=max(1,(len(rows)+4)//5); page=max(0,min(page,pages-1)); visible=rows[page*5:page*5+5]
+        v,c=panel('Mercado de pets — Meus anúncios' if own else 'Mercado de pets')
+        c.add_item(discord.ui.TextDisplay(f'{len(rows)} anúncios · Página {page+1}/{pages}'))
+        for idx,r in enumerate(visible):
+            if idx: c.add_item(discord.ui.Separator())
+            pet=pets.CATALOG[r['pet']]
+            c.add_item(discord.ui.Section(discord.ui.TextDisplay(f"{pets.ICONS[pet.tier]} **{pet.name}**\n{pet.description}\n**{r['price']} moedas** · anúncio P#{r['id']}\nVendedor: <@{r['seller']}>"),accessory=discord.ui.Thumbnail(pet.image)))
+        if visible:
+            selector=discord.ui.Select(placeholder='Comprar ou cancelar anúncio',options=[discord.SelectOption(label=f"{'Cancelar' if r['seller']==u else 'Comprar'} P#{r['id']} · {pets.CATALOG[r['pet']].name}",value=str(r['id'])) for r in visible])
+            async def choose(i):
+                if not await auth(i,u): return
+                r=next((r for r in visible if str(r['id'])==selector.values[0]),None)
+                if not r: return await i.response.send_message('Anúncio indisponível.',ephemeral=True)
+                if r['seller']==u:
+                    result=pet_market.cancel(db,u,r['id'])
+                    if result=='Anúncio cancelado.': await i.response.edit_message(view=browse_pets(u,page,own,rarity))
+                    else: await i.response.send_message(result,ephemeral=True)
+                else: await i.response.send_message(view=confirm(u,f"Comprar {pets.CATALOG[r['pet']].name} por {r['price']} moedas?",lambda:pet_market.buy(db,u,r['id'])),ephemeral=True)
+            selector.callback=choose; c.add_item(discord.ui.ActionRow(selector))
+        filt=discord.ui.Select(placeholder='Filtrar raridade',options=[discord.SelectOption(label='Todas',value='-1',default=rarity==-1)]+[discord.SelectOption(label=name,value=str(j),default=rarity==j) for j,name in enumerate(pets.RARITIES)])
+        async def filter_rarity(i):
+            if await auth(i,u): await i.response.edit_message(view=browse_pets(u,0,own,int(filt.values[0])))
+        filt.callback=filter_rarity; c.add_item(discord.ui.ActionRow(filt))
+        row=discord.ui.ActionRow()
+        for label,delta in [('Anterior',-1),('Próximo',1),('Atualizar',0)]:
+            b=discord.ui.Button(label=label,disabled=(delta==-1 and page==0) or (delta==1 and page==pages-1))
+            async def nav(i,d=delta):
+                if await auth(i,u): await i.response.edit_message(view=browse_pets(u,page+d,own,rarity))
+            b.callback=nav; row.add_item(b)
+        async def mine(i):
+            if await auth(i,u): await i.response.edit_message(view=browse_pets(u,0,not own,rarity))
+        async def sell(i):
+            if await auth(i,u): await i.response.send_message(view=sell_pet_view(u),ephemeral=True)
+        for label,cb in [('Todos anúncios' if own else 'Meus anúncios',mine),('Anunciar pet',sell)]:
+            b=discord.ui.Button(label=label); b.callback=cb; row.add_item(b)
+        c.add_item(row)
+        async def weapons(i):
+            if await auth(i,u): await i.response.edit_message(view=browse(u,own=own))
+        button(c,'Equipamentos',weapons,discord.ButtonStyle.primary)
+        footer(c); return v
+    def sell_pet_view(u):
+        v,c=panel('Anunciar pet')
+        available=[p for p in pets.owned(db,u) if not pet_market.locked(db,u,p.key) and not pet_market.collecting(db,u,p.key)]
+        if not available:
+            c.add_item(discord.ui.TextDisplay('Nenhum pet disponível. Pets anunciados ou em coleta não podem ser vendidos.')); footer(c); return v
+        selector=discord.ui.Select(placeholder='Escolher pet',options=[discord.SelectOption(label=p.name,value=p.key,description=p.description) for p in available])
+        async def choose(i):
+            if await auth(i,u):
+                key=selector.values[0]; await i.response.send_modal(Amount(u,lambda price:pet_market.list_pet(db,u,key,price)))
+        selector.callback=choose; c.add_item(discord.ui.ActionRow(selector)); footer(c); return v
     def sell_view(u):
         v,c=panel('Anunciar equipamento'); rows=[r for r in gear.items(db,u) if r[0] not in gear.loadout(db,u).values() and not gear.locked(db,r[0])]
         if not rows: c.add_item(discord.ui.TextDisplay('Nenhum item disponível.')); return v
@@ -153,4 +209,4 @@ def install(bot,db,ensure,panel,footer):
     @bot.command(name='comerciohistorico')
     async def history(ctx):
         if not await ensure(ctx): return
-        u=str(ctx.author.id); v,c=panel('Histórico comercial'); rows=db.execute("SELECT * FROM rpg_market WHERE state='sold' AND (seller=? OR buyer=? OR ?=?) ORDER BY id DESC LIMIT 10",(u,u,u,market.OWNER)).fetchall(); c.add_item(discord.ui.TextDisplay('\n'.join(f"Venda #{r['id']} · {r['price']} moedas · imposto {r['tax']}" for r in rows) or 'Sem vendas.')); bids=db.execute('SELECT * FROM rpg_bids WHERE user=? ORDER BY id DESC LIMIT 10',(u,)).fetchall(); c.add_item(discord.ui.TextDisplay('**Seus lances**\n'+('\n'.join(f"Leilão #{r['auction']} · {r['amount']} moedas" for r in bids) or 'Nenhum'))); footer(c); await ctx.send(view=v)
+        u=str(ctx.author.id); v,c=panel('Histórico comercial'); rows=db.execute("SELECT * FROM rpg_market WHERE state='sold' AND (seller=? OR buyer=? OR ?=?) ORDER BY id DESC LIMIT 10",(u,u,u,market.OWNER)).fetchall(); c.add_item(discord.ui.TextDisplay('\n'.join(f"Venda #{r['id']} · {r['price']} moedas · imposto {r['tax']}" for r in rows) or 'Sem vendas.')); bids=db.execute('SELECT * FROM rpg_bids WHERE user=? ORDER BY id DESC LIMIT 10',(u,)).fetchall(); c.add_item(discord.ui.TextDisplay('**Seus lances**\n'+('\n'.join(f"Leilão #{r['auction']} · {r['amount']} moedas" for r in bids) or 'Nenhum'))); pet_rows=db.execute("SELECT * FROM rpg_pet_market WHERE state='sold' AND (seller=? OR buyer=? OR ?=?) ORDER BY id DESC LIMIT 10",(u,u,u,market.OWNER)).fetchall(); c.add_item(discord.ui.TextDisplay('**Vendas de pets**\n'+('\n'.join(f"Venda P#{r['id']} · {pets.CATALOG[r['pet']].name} · {r['price']} moedas · imposto {r['tax']}" for r in pet_rows) or 'Nenhuma'))); footer(c); await ctx.send(view=v)

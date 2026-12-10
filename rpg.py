@@ -24,6 +24,8 @@ def install_rpg(bot,db):
     with db:
         db.executemany('INSERT OR IGNORE INTO rpg_portraits(id,name) VALUES(?,?)',STARTERS.items())
         db.executemany("UPDATE rpg_portraits SET url=? WHERE id=? AND url=''", [(f'{ASSET_BASE}/portraits/{filename}', key) for key,filename in PORTRAIT_FILES.items()])
+    import portraits as boss_portraits
+    boss_portraits.setup(db)
     gear.setup(db)
     lang.setup(db)
     def profile(uid):
@@ -35,7 +37,7 @@ def install_rpg(bot,db):
         return db.execute('SELECT * FROM rpg_portraits WHERE id IN (?,?,?) OR id IN (SELECT portrait FROM rpg_portrait_unlocks WHERE user=?) ORDER BY id',(*STARTERS,str(uid))).fetchall()
     def panel(title):
         v=discord.ui.LayoutView(timeout=180); c=discord.ui.Container(accent_colour=0xbd303b); c.add_item(discord.ui.TextDisplay('## '+title)); c.add_item(discord.ui.Separator()); v.add_item(c); return v,c
-    def footer(c): c.add_item(discord.ui.TextDisplay('-# Guild Manager • RPG v1.4'))
+    def footer(c): c.add_item(discord.ui.TextDisplay('-# Guild Manager • RPG v1.4.1'))
     async def refresh(message,member):
         if message:
             try: await message.edit(view=profile_view(member,True),allowed_mentions=discord.AllowedMentions.none())
@@ -163,21 +165,31 @@ def install_rpg(bot,db):
                 select.callback=choose; c.add_item(discord.ui.ActionRow(select))
             available=[o for o in options if int(o.value) not in slots.values()]
             if available:
-                select=discord.ui.Select(placeholder='Descartar item',options=available)
+                select=discord.ui.Select(placeholder='Descartar equipamentos',options=available,min_values=1,max_values=len(available))
                 async def choose_discard(i):
                     if not await authorized(i): return
-                    k=int(select.values[0]); data=gear.info(db,uid,k)
-                    if not data or k in gear.loadout(db,uid).values(): return await i.response.send_message('Item indisponível ou equipado.',ephemeral=True)
-                    original=i.message; confirm,cc=panel('Descartar equipamento'); cc.add_item(discord.ui.TextDisplay(describe(k)+'\n\nEsta ação é irreversível.'))
-                    yes=discord.ui.Button(label='Descartar',style=discord.ButtonStyle.danger); no=discord.ui.Button(label='Cancelar',style=discord.ButtonStyle.secondary)
+                    ids=tuple(dict.fromkeys(int(x) for x in select.values))
+                    if not ids or any(not gear.info(db,uid,k) or k in gear.loadout(db,uid).values() or gear.locked(db,k) for k in ids): return await i.response.send_message('Seleção indisponível. Atualize o inventário.',ephemeral=True)
+                    original=i.message; confirm,cc=panel(f'Descartar {len(ids)} equipamento(s)')
+                    cc.add_item(discord.ui.TextDisplay('\n'.join(f"• {gear.info(db,uid,k)[0]} · {gear.RARITIES[gear.info(db,uid,k)[4]][1]} · #{k}" for k in ids)+'\n\nEsta ação é irreversível.'))
+                    yes=discord.ui.Button(label='Descartar todos',style=discord.ButtonStyle.danger); no=discord.ui.Button(label='Cancelar',style=discord.ButtonStyle.secondary)
+                    completed=False
                     async def finish(j):
+                        nonlocal completed
                         if not await authorized(j): return
-                        ok=gear.discard(db,uid,k)
-                        result,rc=panel('Item descartado' if ok else 'Item indisponível ou equipado'); await j.response.edit_message(view=result)
-                        try: await original.edit(view=inventory_view(member,equipment))
-                        except discord.HTTPException: pass
+                        if completed: return await j.response.send_message('Confirmação já utilizada.',ephemeral=True)
+                        completed=True
+                        count=gear.discard_many(db,uid,ids)
+                        result,rc=panel(f'{count} equipamento(s) descartado(s)' if count else 'Seleção mudou; nenhum item descartado.')
+                        await j.response.edit_message(view=result)
+                        if count:
+                            try: await original.edit(view=inventory_view(member,equipment))
+                            except discord.HTTPException: pass
                     async def cancel(j):
-                        if await authorized(j): await j.response.edit_message(view=panel('Descarte cancelado')[0])
+                        nonlocal completed
+                        if await authorized(j):
+                            completed=True
+                            await j.response.edit_message(view=panel('Descarte cancelado')[0])
                     yes.callback=finish; no.callback=cancel; cc.add_item(discord.ui.ActionRow(yes,no)); footer(cc)
                     await i.response.send_message(view=confirm,ephemeral=True)
                 select.callback=choose_discard; c.add_item(discord.ui.ActionRow(select))
@@ -192,10 +204,10 @@ def install_rpg(bot,db):
     async def ranking(ctx):
         rows=db.execute('SELECT name,level,xp FROM rpg_profiles ORDER BY level DESC,xp DESC,user LIMIT 10').fetchall()
         v,c=panel('Ranking de aventureiros'); c.add_item(discord.ui.TextDisplay('\n'.join(f"{i}. {discord.utils.escape_mentions(discord.utils.escape_markdown(r[0]))} — Nível {r[1]} • {r[2]} XP" for i,r in enumerate(rows,1)) or 'Sem personagens.')); footer(c); await ctx.send(view=v,allowed_mentions=discord.AllowedMentions.none())
-    GUIDE = [('Primeiros passos', '**Comece aqui**\n1. `#perfil` — crie seu personagem.\n2. `#equipamentos` — resgate o kit inicial e equipe duas armas.\n3. `#treino` — enfrente um acampamento solo.\n4. `#boss 1` — abra sua primeira expedição.\n\n`#perfil @membro` consulta outro personagem. Personalize nome e retrato no perfil.'), ('Combate e expedições', '`#treino` — acampamento solo de três ondas, com 2 a 5 inimigos simultâneos.\n`#grupo` — treino cooperativo de 2 a 10 jogadores.\n`#boss` — catálogo e níveis exigidos.\n`#boss número` — abra uma expedição.\n\nTurnos de 30 segundos. Em grupo, clique em Selecionar habilidade no painel a cada turno para abrir seu menu privado no canal (sem DM). No acampamento, escolha a habilidade e o inimigo diretamente no painel, em qualquer ordem. Habilidades sem alvo são executadas imediatamente. Vida, recargas e Ultimate continuam entre as ondas. Conquiste as três ondas para ganhar moedas e XP, sem equipamentos. O grupo de treinamento cooperativo não dá recompensas. Qualquer nível pode entrar em uma expedição aberta.\n`#exploracao` — Qinghe (15), Kaifeng (30) e Hexi (45): três ondas extremas, cada uma com 4–5 inimigos ou um boss até o nível da região. Solo ou até 10 jogadores; nível só para criar; 12h de recarga ao iniciar; 5 armas ao vencer todas as ondas. Selecione o inimigo no menu privado para ataques e venenos.'), ('Armas e raridades', '`#inventario` — veja seus itens (20 espaços).\n`#equipamentos` — equipe, desequipe ou descarte armas.\nA arma principal define sua classe; ambas somam atributos.\n\n**Raridades:** Comum, Incomum, Raro, Épico, Lendário e Mítico.\nArmas lendárias e míticas na posição principal concedem passivas; ambas concedem uma Ultimate exclusiva da arma principal, utilizável uma vez por batalha.'), ('Classes e habilidades', '**Tank:** provocação e proteção da equipe.\n**DPS:** dano, vulnerabilidade e execução.\n**Healer:** cura direcionada, cura coletiva, purificação e escudo.\n\nTodas as classes podem atacar e defender. Habilidades especiais possuem recarga em turnos, sem energia. Consulte as descrições no menu de combate.'), ('Economia e comércio', '`#daily` — 25 moedas por dia.\n`#carteira` — saldo e pagamentos GvG.\n`#mercado` — consulte anúncios.\n`#vender` — anuncie itens (taxa de 10%).\n`#leilao` — lances e resgates pendentes.\n`#troca @membro` — proposta de troca.\n`#comerciohistorico` — histórico.\nAvisos de comércio são enviados por DM quando possível.\n`#loja` — compre consumíveis por nível.\n`#consumiveis` — veja seu estoque. Use o botão Consumíveis durante o combate; recarga compartilhada de 3 turnos, sem gastar a ação. Fortuna e Sabedoria: antes da resolução do primeiro turno.'), ('Progressão', '`#perfil` — nível, XP e atributos.\n`#ranking` — classificação.\n`#boss` — desbloqueios.\nVitórias de boss concedem XP, moedas e uma arma garantida. Exploração concede cinco. Use `#resgatarloot` se houver armas pendentes por arsenal cheio. Nível máximo 70. Phantoms dão recompensas superiores.'), ('GvG', '`#carteira` — consulte pagamentos.\nInscrições de GvG rendem 100 moedas por dia inscrito, pagas na segunda seguinte, às 00h01, conforme o registro válido.')]
+    GUIDE = [('Primeiros passos', '**Comece aqui**\n1. `#perfil` — crie seu personagem.\n2. `#equipamentos` — resgate o kit inicial e equipe duas armas.\n3. `#treino` — enfrente um acampamento solo.\n4. `#boss 1` — abra sua primeira expedição.\n\n`#perfil @membro` consulta outro personagem. Personalize nome e retrato no perfil. Bosses podem desbloquear retratos (5% por vitória).'), ('Combate e expedições', '`#treino` — acampamento solo de três ondas, com 2 a 5 inimigos simultâneos.\n`#grupo` — treino cooperativo de 2 a 10 jogadores.\n`#boss` — catálogo e níveis exigidos.\n`#boss número` — abra uma expedição.\n\nTurnos de 30 segundos. Em grupo, clique em Selecionar habilidade no painel a cada turno para abrir seu menu privado no canal (sem DM). No acampamento, escolha a habilidade e o inimigo diretamente no painel, em qualquer ordem. Habilidades sem alvo são executadas imediatamente. Vida, recargas e Ultimate continuam entre as ondas. Conquiste as três ondas para ganhar moedas e XP, sem equipamentos. O grupo de treinamento cooperativo não dá recompensas. Qualquer nível pode entrar em uma expedição aberta.\n`#exploracao` — Qinghe (15), Kaifeng (30) e Hexi (45): três ondas extremas, cada uma com 4–5 inimigos ou um boss até o nível da região. Solo ou até 10 jogadores; nível só para criar; 12h de recarga ao iniciar; 5 armas ao vencer todas as ondas. Selecione o inimigo no menu privado para ataques e venenos.'), ('Armas e raridades', '`#inventario` — veja seus itens (20 espaços).\n`#equipamentos` — equipe, desequipe ou descarte várias armas de uma vez.\nA arma principal define sua classe; ambas somam atributos.\n\n**Raridades:** Comum, Incomum, Raro, Épico, Lendário e Mítico.\nArmas lendárias e míticas na posição principal concedem passivas; ambas concedem uma Ultimate exclusiva da arma principal, utilizável uma vez por batalha.'), ('Classes e habilidades', '**Tank:** provocação e proteção da equipe.\n**DPS:** dano, vulnerabilidade e execução.\n**Healer:** cura direcionada, cura coletiva, purificação e escudo.\n\nTodas as classes podem atacar e defender. Habilidades especiais possuem recarga em turnos, sem energia. Consulte as descrições no menu de combate.'), ('Economia e comércio', '`#daily` — 25 moedas por dia.\n`#carteira` — saldo e pagamentos GvG.\n`#mercado` — consulte anúncios de armas e pets.\n`#vender` — anuncie itens (taxa de 10%).\n`#leilao` — lances e resgates pendentes.\n`#troca @membro` — proposta de troca.\n`#comerciohistorico` — histórico.\nAvisos de comércio são enviados por DM quando possível.\n`#loja` — compre consumíveis por nível.\n`#consumiveis` — veja seu estoque. Use o botão Consumíveis durante o combate; recarga compartilhada de 3 turnos, sem gastar a ação. Fortuna e Sabedoria: antes da resolução do primeiro turno.'), ('Progressão', '`#perfil` — nível, XP e atributos.\n`#ranking` — classificação.\n`#boss` — desbloqueios.\nVitórias de boss concedem XP, moedas e uma arma garantida. Exploração concede cinco. Use `#resgatarloot` se houver armas pendentes por arsenal cheio. Nível máximo 70. Phantoms dão recompensas superiores.'), ('GvG', '`#carteira` — consulte pagamentos.\nInscrições de GvG rendem 100 moedas por dia inscrito, pagas na segunda seguinte, às 00h01, conforme o registro válido.')]
     GUIDE = list(GUIDE) + [('Missões diárias', '`#missoes` — veja três objetivos diários e resgate moedas. Renovação às 00h de Brasília. Apenas expedições vitoriosas contam.')]
     GUIDE.append(('Catálogo de bosses', 'Abra uma expedição com `#boss número`. Os nomes em português são traduções descritivas; os nomes públicos permanecem em inglês.'))
-    GUIDE.append(('Companheiros', '`#pet` — coleção de gansos (XP), gatos (moedas) e cavalos (armas). Raridades: raro, lendário, mítico. Drop independente: 0,5% por vitória de boss e 1% por exploração completa. Envie um pet por 6h, resgate e envie novamente. Duplicatas não são adicionadas.'))
+    GUIDE.append(('Companheiros', '`#pet` — coleção de gansos (XP), gatos (moedas) e cavalos (armas). Raridades: raro, lendário, mítico. Drop independente: 0,5% por vitória de boss e 1% por exploração completa. Envie um pet por 6h, resgate e envie novamente. Duplicatas não são adicionadas. Negocie pets no #mercado. Pets em coleta não podem ser anunciados.'))
     def guide_view(owner, page=0):
         language=lang.language(db,owner); en=language=='en'; guide=lang.GUIDE_EN if en else GUIDE
         v,c=panel('Adventurer Guide' if en else 'Guia do Aventureiro')

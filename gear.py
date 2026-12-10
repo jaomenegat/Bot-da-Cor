@@ -45,3 +45,23 @@ def discard(db,uid,i):
     if locked(db,i): return False
     with db:
         return bool(db.execute('DELETE FROM rpg_gear_instances WHERE user=? AND id=? AND NOT EXISTS(SELECT 1 FROM rpg_gear_slots WHERE instance=?)',(uid,i,i)).rowcount)
+
+
+def discard_many(db,uid,ids):
+    """All or nothing: never delete equipped, advertised or foreign items."""
+    ids=tuple(dict.fromkeys(int(i) for i in ids))
+    if not 1<=len(ids)<=20: return 0
+    marks=','.join('?' for _ in ids)
+    with db:
+        # Validate the entire selection before one bulk DELETE (no await in this transaction).
+        has_market=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rpg_market'").fetchone()
+        condition="user=? AND id IN ("+marks+") AND NOT EXISTS(SELECT 1 FROM rpg_gear_slots s WHERE s.instance=rpg_gear_instances.id)"
+        args=(str(uid),*ids)
+        if has_market:
+            condition+=" AND NOT EXISTS(SELECT 1 FROM rpg_market m WHERE m.instance=rpg_gear_instances.id AND m.state='active' AND m.expires>?)"
+            args+= (int(time.time()),)
+        count=db.execute('SELECT count(*) FROM rpg_gear_instances WHERE '+condition,args).fetchone()[0]
+        if count!=len(ids): return 0
+        deleted=db.execute('DELETE FROM rpg_gear_instances WHERE '+condition,args).rowcount
+        if deleted!=len(ids): raise RuntimeError('Descarte incompleto')
+        return deleted

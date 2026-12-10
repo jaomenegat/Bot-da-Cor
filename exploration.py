@@ -37,7 +37,12 @@ class Exploration:
     @property
     def xp(self): return (500,1000,1800)[self.tier-1]
     @property
-    def weights(self): return tuple(w*(1.20 if i>=3 else 1.10 if i==2 else 1) for i,w in enumerate(self.base.weights))
+    def weights(self):
+        # Exploration is a three-wave, 12-hour challenge. Minimum rarity: rare.
+        # Order: common, uncommon, rare, epic, legendary, mythic.
+        return ((0, 0, 62.8, 30, 6, 1.2),
+                (0, 0, 53, 36, 9, 2),
+                (0, 0, 42, 43, 12, 3))[self.tier-1]
 
 TIERS=tuple(Exploration(i) for i in range(1,4))
 

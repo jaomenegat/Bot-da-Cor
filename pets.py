@@ -56,6 +56,8 @@ def send(db,uid,key,revision,now=None):
     uid=str(uid); now=int(time.time()) if now is None else int(now)
     with db:
         if key not in CATALOG or not db.execute('SELECT 1 FROM rpg_pets WHERE user=? AND pet=?',(uid,key)).fetchone(): return 'Pet indisponível.'
+        from pet_market import locked
+        if locked(db,uid,key): return 'Pet anunciado no mercado.'
         if not db.execute('SELECT 1 FROM rpg_profiles WHERE user=?',(uid,)).fetchone(): return 'Perfil inexistente.'
         db.execute('INSERT OR IGNORE INTO rpg_pet_collection(user,pet,started,revision) VALUES(?,?,NULL,0)',(uid,key))
         changed=db.execute('UPDATE rpg_pet_collection SET pet=?,started=?,revision=revision+1 WHERE user=? AND started IS NULL AND revision=?',(key,now,uid,revision)).rowcount
@@ -90,9 +92,10 @@ def install(bot,db,ensure,panel,footer):
             self.uid=str(uid); self.selected=None; self.version=0
         def render(self,notice=''):
             self.version+=1; version=self.version
-            pets=owned(db,self.uid); keys={p.key for p in pets}
+            from pet_market import locked
+            pets=owned(db,self.uid); available=[p for p in pets if not locked(db,self.uid,p.key)]; keys={p.key for p in available}
             current,started,revision=state(db,self.uid)
-            if self.selected not in keys: self.selected=current if current in keys else (pets[0].key if pets else None)
+            if self.selected not in keys: self.selected=current if current in keys else (available[0].key if available else None)
             now=int(time.time()); ready=started is not None and now>=started+DURATION
             v,c=panel('Companheiros do aventureiro')
             def add(s): c.add_item(discord.ui.TextDisplay(s))
@@ -103,7 +106,7 @@ def install(bot,db,ensure,panel,footer):
             if notice: add(notice)
             add(f'**Seus pets — {len(pets)}/9**')
             for pet in pets:
-                c.add_item(discord.ui.Section(discord.ui.TextDisplay(f'{ICONS[pet.tier]} **{pet.name}**\n{pet.description}'),accessory=discord.ui.Thumbnail(pet.image)))
+                c.add_item(discord.ui.Section(discord.ui.TextDisplay(f'{ICONS[pet.tier]} **{pet.name}**\n{pet.description}'+(' · Anunciado' if pet.key not in keys else '')),accessory=discord.ui.Thumbnail(pet.image)))
             if not pets: add('Você ainda não possui pets. Vença bosses ou explorações para encontrá-los.')
             async def authorized(i):
                 if str(i.user.id)!=self.uid:
@@ -111,15 +114,15 @@ def install(bot,db,ensure,panel,footer):
                 if version!=self.version:
                     await i.response.send_message('Painel desatualizado. Use #pet.',ephemeral=True); return False
                 return True
-            if pets:
-                selector=discord.ui.Select(placeholder='Selecionar pet',disabled=started is not None,options=[discord.SelectOption(label=p.name,value=p.key,description=p.description,default=p.key==(current if started is not None else self.selected)) for p in pets])
+            if available:
+                selector=discord.ui.Select(placeholder='Selecionar pet',disabled=started is not None,options=[discord.SelectOption(label=p.name,value=p.key,description=p.description,default=p.key==(current if started is not None else self.selected)) for p in available])
                 async def select(i):
                     if not await authorized(i): return
                     values=(i.data or {}).get('values',[])
                     if len(values)!=1 or values[0] not in keys: return await i.response.send_message('Pet inválido.',ephemeral=True)
                     self.selected=values[0]; await i.response.edit_message(view=self.render())
                 selector.callback=select; c.add_item(discord.ui.ActionRow(selector))
-            send_button=discord.ui.Button(label='Enviar pet',style=discord.ButtonStyle.success,disabled=not pets or started is not None)
+            send_button=discord.ui.Button(label='Enviar pet',style=discord.ButtonStyle.success,disabled=not available or started is not None)
             claim_button=discord.ui.Button(label='Resgatar recompensas',style=discord.ButtonStyle.primary,disabled=not ready)
             async def dispatch(i):
                 if not await authorized(i): return
